@@ -65,26 +65,25 @@ brew install qemu dbus glib gettext
 
 ```sh
 cd mac
-./build.sh                 # release .app -> mac/build/vDroid.app
-./build.sh --debug         # debug 构建
-./build.sh --dmg           # 额外生成 build/vDroid-<ver>.dmg
+./build.sh                        # 自包含 release .app -> mac/build/vDroid.app
+./build.sh --dmg                  # 同时生成含 /Applications 快捷方式的 build/vDroid-<ver>.dmg
+./build.sh --debug --no-bundle-runtime  # 本地快速开发构建（运行时用 Homebrew QEMU/dbus）
 ./build.sh --sign "Developer ID Application: ..."
-./build.sh --no-bundle-dylibs   # 改为运行时链接 Homebrew dylib
+./scripts/notarize.sh --sign "Developer ID Application: ..." --profile "vdroid-notary"
 ```
 
-`build.sh` 会编译 Swift Package、组装 `vDroid.app`、把非系统 dylib 递归打包到
-`Contents/Frameworks` 并改写成 `@rpath`，最后对 bundle 做签名。
+`build.sh` 会编译 Swift Package，将 `qemu-system-aarch64`、`qemu-img`、`dbus-daemon`、
+`edk2-aarch64-code.fd`、`keymaps` 及私有 `dbus-session.conf` 打进 `.app`，把全部非系统
+dylib 递归打包到 `Contents/Frameworks` 并改写为 `@rpath`（自动校验 0 条 Homebrew 外部依赖），
+为内置 QEMU 签入 `com.apple.security.hypervisor` 权限并通过 `codesign --verify --deep --strict`。
 
-开发时也可以直接用 SwiftPM：
+开发时也可以直接用 SwiftPM（自动回退到 Homebrew QEMU/dbus）：
 
 ```sh
 cd mac
 swift build
 swift run vDroid
 ```
-
-> QEMU、`dbus-daemon` 和 edk2 固件目前仍从 Homebrew 解析；把它们打进
-> `Contents/Resources` 属于后续（Phase 4）工作。
 
 ## 运行
 

@@ -68,27 +68,26 @@ brew install qemu dbus glib gettext
 
 ```sh
 cd mac
-./build.sh                 # release .app -> mac/build/vDroid.app
-./build.sh --debug         # debug build
-./build.sh --dmg           # also create build/vDroid-<ver>.dmg
+./build.sh                        # self-contained release .app -> mac/build/vDroid.app
+./build.sh --dmg                  # also create drag-to-Applications build/vDroid-<ver>.dmg
+./build.sh --debug --no-bundle-runtime  # fast dev build using Homebrew QEMU/dbus
 ./build.sh --sign "Developer ID Application: ..."
-./build.sh --no-bundle-dylibs   # link Homebrew dylibs at runtime instead
+./scripts/notarize.sh --sign "Developer ID Application: ..." --profile "vdroid-notary"
 ```
 
-`build.sh` compiles the Swift package, assembles `vDroid.app`, recursively
-bundles the non-system dylibs into `Contents/Frameworks` with `@rpath`
-install names, and ad-hoc signs the bundle.
+`build.sh` compiles the Swift package, bundles `qemu-system-aarch64`, `qemu-img`,
+`dbus-daemon`, `edk2-aarch64-code.fd`, `keymaps`, and a private `dbus-session.conf`,
+recursively bundles all 29 non-system dylibs into `Contents/Frameworks` with `@rpath`
+install names (verified 0 Homebrew runtime references), signs QEMU with
+`com.apple.security.hypervisor`, and verifies the bundle with `codesign --verify --deep --strict`.
 
-For development you can also use SwiftPM directly:
+For development you can also use SwiftPM directly (falls back to Homebrew QEMU/dbus):
 
 ```sh
 cd mac
 swift build
 swift run vDroid
 ```
-
-> QEMU, `dbus-daemon` and the edk2 firmware are still resolved from Homebrew
-> at runtime. Bundling them into `Contents/Resources` is a later (Phase 4) step.
 
 ## Run
 

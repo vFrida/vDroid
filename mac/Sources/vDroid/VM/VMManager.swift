@@ -440,17 +440,23 @@ final class VMManager: ObservableObject {
 
         let dbus = Process()
         dbus.executableURL = URL(fileURLWithPath: Self.dbusDaemonPath())
-        dbus.arguments = [
-            "--session",
+        var dbusArgs: [String] = []
+        if let dbusConfig = Self.dbusConfigPath() {
+            dbusArgs.append("--config-file=\(dbusConfig)")
+        } else {
+            dbusArgs.append("--session")
+        }
+        dbusArgs.append(contentsOf: [
             "--address=unix:path=\(busPath)",
             "--nofork",
             "--print-pid",
-        ]
+        ])
+        dbus.arguments = dbusArgs
         dbus.standardOutput = try FileHandle(forWritingTo: URL(fileURLWithPath: dbusLogPath))
         dbus.standardError = dbus.standardOutput
         try dbus.run()
         dbusProcess = dbus
-        try waitForSocket(busPath, timeout: 3)
+        try waitForSocket(busPath, timeout: 3, process: dbus, logPath: dbusLogPath, processName: "dbus-daemon")
 
         status = "Starting QEMU"
         appendLog("starting qemu")
@@ -477,6 +483,11 @@ final class VMManager: ObservableObject {
             "-cpu", "host",
             "-m", "\(config.memoryMB)",
             "-smp", "\(config.cpus)",
+        ]
+        if let qemuShareDir = Self.qemuShareDirectory() {
+            qemuArgs.append(contentsOf: ["-L", qemuShareDir])
+        }
+        qemuArgs.append(contentsOf: [
             "-drive", "if=pflash,unit=0,file=\(Self.efiCodePath()),file.locking=off,format=raw,readonly=on",
             "-drive", efiVarsDrive,
             "-drive", "file=\(vda.path),if=none,id=vda,node-name=vda-node,format=qcow2,discard=unmap,detect-zeroes=unmap",
@@ -493,7 +504,7 @@ final class VMManager: ObservableObject {
             "-device", "virtio-serial-pci",
             "-chardev", "qemu-vdagent,id=ch1,name=vdagent,clipboard=on",
             "-device", "virtserialport,chardev=ch1,name=com.redhat.spice.0",
-        ]
+        ])
         if config.audioEnabled {
             qemuArgs.append(contentsOf: [
                 "-device", "intel-hda",
@@ -621,11 +632,12 @@ final class VMManager: ObservableObject {
     }
 
     private func waitForSocket(_ path: String, timeout: TimeInterval,
-                               process: Process? = nil, logPath: String? = nil) throws {
+                               process: Process? = nil, logPath: String? = nil,
+                               processName: String = "QEMU") throws {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if let process, !process.isRunning {
-                throw Self.processExitedError(name: "QEMU", process: process, logPath: logPath)
+                throw Self.processExitedError(name: processName, process: process, logPath: logPath)
             }
             if FileManager.default.fileExists(atPath: path) {
                 return
@@ -678,7 +690,14 @@ final class VMManager: ObservableObject {
         return (720, 1280)
     }
 
+    private static func bundledHelperPath(_ name: String) -> String? {
+        let url = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Helpers/\(name)")
+        return FileManager.default.isExecutableFile(atPath: url.path) ? url.path : nil
+    }
+
     private static func qemuBinaryPath() -> String {
+        if let bundled = bundledHelperPath("qemu-system-aarch64") { return bundled }
         for path in ["/opt/homebrew/bin/qemu-system-aarch64", "/usr/local/bin/qemu-system-aarch64"] {
             if FileManager.default.isExecutableFile(atPath: path) { return path }
         }
@@ -686,13 +705,33 @@ final class VMManager: ObservableObject {
     }
 
     private static func dbusDaemonPath() -> String {
+        if let bundled = bundledHelperPath("dbus-daemon") { return bundled }
         for path in ["/opt/homebrew/bin/dbus-daemon", "/usr/local/bin/dbus-daemon"] {
             if FileManager.default.isExecutableFile(atPath: path) { return path }
         }
         return "/opt/homebrew/bin/dbus-daemon"
     }
 
+    private static func dbusConfigPath() -> String? {
+        let bundled = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Resources/dbus-session.conf").path
+        return FileManager.default.fileExists(atPath: bundled) ? bundled : nil
+    }
+
+    private static func qemuShareDirectory() -> String? {
+        let bundled = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Resources/qemu").path
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: bundled, isDirectory: &isDir), isDir.boolValue {
+            return bundled
+        }
+        return nil
+    }
+
     private static func efiCodePath() -> String {
+        let bundled = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Resources/qemu/edk2-aarch64-code.fd").path
+        if FileManager.default.fileExists(atPath: bundled) { return bundled }
         for path in [
             "/opt/homebrew/share/qemu/edk2-aarch64-code.fd",
             "/usr/local/share/qemu/edk2-aarch64-code.fd",

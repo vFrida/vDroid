@@ -113,6 +113,17 @@
   - 工具栏支持 `Side by Side` 并排显示与单屏切换（`Display 1` / `Display 2` …），每屏独立 Metal 渲染
 - Phase 3 全部完成
 
+### Phase 4 进展（2026-12-12）
+
+- 自包含应用打包已完成（`mac/build.sh`、`mac/scripts/qemu.entitlements`、`mac/scripts/dbus-session.conf`、`mac/scripts/notarize.sh`）：
+  - `build.sh` 默认将 `qemu-system-aarch64`、`qemu-img`、`dbus-daemon` 打入 `Contents/Helpers/`，将 `edk2-aarch64-code.fd`、`efi-virtio.rom`、`keymaps/`、`dbus-session.conf` 打入 `Contents/Resources/`
+  - BFS 递归打包全部 29 个非系统 dylib 到 `Contents/Frameworks/` 并重写为 `@rpath`，自动校验 **0 条** `/opt/homebrew` 或 `/usr/local` 外部依赖残留
+  - 为内置 `qemu-system-aarch64` 签入 `com.apple.security.hypervisor` 与 `com.apple.security.cs.allow-jit` entitlement；使用真实 Developer ID 证书时自动启用 Hardened Runtime（`--options runtime --timestamp`），通过 `codesign --verify --deep --strict`
+  - `VMManager` 与 `SnapshotManager` 优先解析 `.app` 内置运行时与 `-L` 固件目录，开发模式（`swift run`）自动回退 Homebrew
+  - `--dmg` 生成含 `/Applications` 快捷方式的拖拽安装镜像（`vDroid-0.1.0.dmg`，19MB；`vDroid.app` 126MB），并提供 `scripts/notarize.sh` 支持 Apple `notarytool` 公证与 `stapler` 装订
+  - 已实机验证：自包含 `vDroid.app` 直接调用内置 `dbus-daemon`、`qemu-system-aarch64`（HVF）与 `edk2`，`display 1`、`audio`、`clipboard` 全部正常注册
+- 待办：接入正式 Apple Developer ID 证书公证与自动更新（Sparkle）
+
 镜像配置要点：
 
 - Backend=QEMU，UEFI，2 vCPU / 2048MB
@@ -242,7 +253,7 @@ macos-app/
 | 1 MVP | Swift App 骨架、QMP、启动/停止/状态、D-Bus 显示、键盘鼠标、Metal 渲染 | 单窗口可显示 Android 并流畅操作 | 完成 |
 | 2 体验 | 全屏、缩放、串口、日志分栏 | 流畅度达标、可调试 | 完成 |
 | 3 完善 | 音频、剪贴板、快照、共享目录、多显示器 | 功能完整 | 完成 |
-| 4 发布 | 正式签名、公证、DMG、自动更新 | 可分发安装 | 进行中（.app 组装/dylib 打包/ad-hoc 签名已完成） |
+| 4 发布 | 正式签名、公证、DMG、自动更新 | 可分发安装 | 进行中（自包含打包/HVF 签名/DMG/公证脚本已完成，待接正式证书公证） |
 
 ## 8. 风险与应对
 

@@ -452,6 +452,9 @@ final class SnapshotManager: ObservableObject {
     }
 
     private nonisolated static func qemuImgBinaryPath() -> String {
+        let bundled = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Helpers/qemu-img").path
+        if FileManager.default.isExecutableFile(atPath: bundled) { return bundled }
         for path in ["/opt/homebrew/bin/qemu-img", "/usr/local/bin/qemu-img"] {
             if FileManager.default.isExecutableFile(atPath: path) { return path }
         }
