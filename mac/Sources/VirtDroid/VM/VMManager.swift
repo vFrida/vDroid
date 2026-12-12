@@ -22,6 +22,7 @@ final class VMManager: ObservableObject {
     @Published private(set) var input: InputController?
 
     let display = DisplayBridge()
+    let serial = SerialConsole()
 
     private var config: VMConfig?
     private var qmp: QmpClient?
@@ -33,6 +34,9 @@ final class VMManager: ObservableObject {
     private static let selectedImageKey = "VirtDroid.selectedImagePath"
 
     init() {
+        serial.onFirstData = { [weak self] in
+            self?.appendLog("serial output received")
+        }
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
             object: nil,
@@ -109,6 +113,7 @@ final class VMManager: ObservableObject {
         qmp?.close()
         qmp = nil
         display.stop()
+        serial.stop()
         input = nil
 
         if let qemuProcess, qemuProcess.isRunning {
@@ -129,6 +134,7 @@ final class VMManager: ObservableObject {
         qmp?.close()
         qmp = nil
         display.stop()
+        serial.stop()
         input = nil
         if let qemuProcess, qemuProcess.isRunning {
             qemuProcess.terminate()
@@ -193,9 +199,10 @@ final class VMManager: ObservableObject {
         let busPath = runtime.appendingPathComponent("bus.sock").path
         let qmpPath = runtime.appendingPathComponent("qmp.sock").path
         let serialPath = runtime.appendingPathComponent("serial.log").path
+        let serialSocketPath = runtime.appendingPathComponent("serial.sock").path
         let qemuLogPath = state.appendingPathComponent("qemu.log").path
         let dbusLogPath = state.appendingPathComponent("dbus.log").path
-        for path in [busPath, qmpPath] {
+        for path in [busPath, qmpPath, serialSocketPath, serialPath] {
             try? FileManager.default.removeItem(atPath: path)
         }
         FileManager.default.createFile(atPath: qemuLogPath, contents: nil)
@@ -249,7 +256,8 @@ final class VMManager: ObservableObject {
             "-audiodev", "coreaudio,id=audio0",
             "-display", "dbus,addr=unix:path=\(busPath),gl=off",
             "-qmp", "unix:\(qmpPath),server=on,wait=off",
-            "-serial", "file:\(serialPath)",
+            "-chardev", "socket,id=serial0,path=\(serialSocketPath),server=on,wait=off,logfile=\(serialPath),logappend=on",
+            "-serial", "chardev:serial0",
             "-pidfile", runtime.appendingPathComponent("qemu.pid").path,
         ]
         qemu.standardOutput = try FileHandle(forWritingTo: URL(fileURLWithPath: qemuLogPath))
@@ -257,6 +265,9 @@ final class VMManager: ObservableObject {
         try qemu.run()
         qemuProcess = qemu
         qemuPath = qmpPath
+
+        serial.start(socketPath: serialSocketPath)
+        appendLog("serial console: \(serialSocketPath)")
 
         try waitForSocket(qmpPath, timeout: 15)
 
