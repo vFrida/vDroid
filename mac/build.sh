@@ -22,7 +22,12 @@
 #
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")" && pwd)"
+SELF="$0"
+case "$SELF" in
+    /*) ;;
+    *) SELF="$PWD/$SELF" ;;
+esac
+ROOT="$(cd "$(dirname "$SELF")" && pwd)"
 cd "$ROOT"
 
 APP_NAME="VirtDroid"
@@ -36,7 +41,7 @@ CREATE_DMG=0
 SIGN_ID="-"
 
 usage() {
-    sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,30p' "$SELF" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
