@@ -12,6 +12,7 @@ final class InputController {
     private var pendingMove: (Double, Double)?
     private var moveScheduled = false
     private var modifierState: [String: Bool] = [:]
+    private var trackpadTouch: (x: Double, y: Double)?
 
     init(client: QmpClient) {
         self.client = client
@@ -77,10 +78,67 @@ final class InputController {
         send { try? self.client.mouseButton(button, down: down) }
     }
 
+    func mouseButton(_ button: String, down: Bool, normX: Double, normY: Double) {
+        let x = min(max(normX, 0), 1)
+        let y = min(max(normY, 0), 1)
+        queue.async {
+            if let touch = self.trackpadTouch {
+                self.trackpadTouch = nil
+                try? self.client.mouseAction(normalizedX: touch.x, normalizedY: touch.y,
+                                             button: "left", down: false)
+            }
+            self.pendingMove = nil
+            try? self.client.mouseAction(normalizedX: x, normalizedY: y,
+                                         button: button, down: down)
+        }
+    }
+
+    /// Translates MacBook trackpad two-finger scroll/swipe into a native touch drag
+    /// (`left` down → move → up) so both vertical scrolling and horizontal swipes work
+    /// smoothly with Android's `tablet2multitouch` driver and native fling physics.
+    func trackpadScrollBegan(normX: Double, normY: Double) {
+        let x = min(max(normX, 0.01), 0.99)
+        let y = min(max(normY, 0.01), 0.99)
+        queue.async {
+            if let existing = self.trackpadTouch {
+                try? self.client.mouseAction(normalizedX: existing.x, normalizedY: existing.y,
+                                             button: "left", down: false)
+            }
+            self.pendingMove = nil
+            self.trackpadTouch = (x, y)
+            try? self.client.mouseAction(normalizedX: x, normalizedY: y,
+                                         button: "left", down: true)
+        }
+    }
+
+    func trackpadScrollChanged(deltaNormX: Double, deltaNormY: Double) {
+        guard abs(deltaNormX) > 0.0001 || abs(deltaNormY) > 0.0001 else { return }
+        queue.async {
+            guard var touch = self.trackpadTouch else { return }
+            touch.x = min(max(touch.x + deltaNormX, 0.01), 0.99)
+            touch.y = min(max(touch.y + deltaNormY, 0.01), 0.99)
+            self.trackpadTouch = touch
+            self.pendingMove = (touch.x, touch.y)
+            guard !self.moveScheduled else { return }
+            self.moveScheduled = true
+            self.flushMoves()
+        }
+    }
+
+    func trackpadScrollEnded() {
+        queue.async {
+            guard let touch = self.trackpadTouch else { return }
+            self.trackpadTouch = nil
+            self.pendingMove = nil
+            try? self.client.mouseAction(normalizedX: touch.x, normalizedY: touch.y,
+                                         button: "left", down: false)
+        }
+    }
+
     func scroll(deltaY: Double) {
         guard abs(deltaY) > 0.001 else { return }
         let up = deltaY > 0
-        let steps = max(1, min(10, Int(abs(deltaY).rounded())))
+        let steps = max(1, min(5, Int(abs(deltaY).rounded())))
         send {
             for _ in 0..<steps {
                 try? self.client.wheel(up: up)

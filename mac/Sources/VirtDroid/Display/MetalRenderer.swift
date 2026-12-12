@@ -13,6 +13,8 @@ final class DisplayMTKView: MTKView, MTKViewDelegate {
     private var texture: MTLTexture?
     private var scaleMode: DisplayScaleMode = .fit
     private var zoom: CGFloat = 1
+    private var activeButtons: Set<String> = []
+    private var isTrackpadScrolling = false
 
     init(bridge: DisplayBridge) {
         self.bridge = bridge
@@ -257,12 +259,17 @@ extension DisplayMTKView {
     }
 
     /// Normalized (0...1, top-left origin) pointer position for the given event.
-    private func normalizedPoint(for event: NSEvent) -> (Double, Double)? {
+    /// When `clamp` is true, coordinates outside the letterboxed guest rect are
+    /// clamped to `0...1` so edge drags (notification shade, bottom swipe) stay smooth.
+    private func normalizedPoint(for event: NSEvent, clamp: Bool = false) -> (Double, Double)? {
         guard let rect = imageRect(), rect.width > 0, rect.height > 0 else { return nil }
         let point = convert(event.locationInWindow, from: nil)
         let nx = (point.x - rect.minX) / rect.width
         // NSView is bottom-left origin; guest framebuffer is top-left origin.
         let ny = 1.0 - (point.y - rect.minY) / rect.height
+        if clamp {
+            return (Double(min(max(nx, 0), 1)), Double(min(max(ny, 0), 1)))
+        }
         guard nx >= 0, nx <= 1, ny >= 0, ny <= 1 else { return nil }
         return (Double(nx), Double(ny))
     }
@@ -279,47 +286,116 @@ extension DisplayMTKView {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        mouseMoved(with: event)
+        guard activeButtons.contains("left"),
+              let input,
+              let p = normalizedPoint(for: event, clamp: true) else { return }
+        input.mouseMoved(normX: p.0, normY: p.1)
     }
 
     override func rightMouseDragged(with event: NSEvent) {
-        mouseMoved(with: event)
+        guard activeButtons.contains("right"),
+              let input,
+              let p = normalizedPoint(for: event, clamp: true) else { return }
+        input.mouseMoved(normX: p.0, normY: p.1)
     }
 
     override func otherMouseDragged(with event: NSEvent) {
-        mouseMoved(with: event)
+        guard activeButtons.contains("middle"),
+              let input,
+              let p = normalizedPoint(for: event, clamp: true) else { return }
+        input.mouseMoved(normX: p.0, normY: p.1)
     }
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        mouseMoved(with: event)
-        input?.mouseButton("left", down: true)
+        guard let input, let p = normalizedPoint(for: event) else { return }
+        if isTrackpadScrolling {
+            isTrackpadScrolling = false
+            input.trackpadScrollEnded()
+        }
+        activeButtons.insert("left")
+        input.mouseButton("left", down: true, normX: p.0, normY: p.1)
     }
 
     override func mouseUp(with event: NSEvent) {
-        input?.mouseButton("left", down: false)
+        guard activeButtons.remove("left") != nil, let input else { return }
+        if let p = normalizedPoint(for: event, clamp: true) {
+            input.mouseButton("left", down: false, normX: p.0, normY: p.1)
+        } else {
+            input.mouseButton("left", down: false)
+        }
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        mouseMoved(with: event)
-        input?.mouseButton("right", down: true)
+        window?.makeFirstResponder(self)
+        guard let input, let p = normalizedPoint(for: event) else { return }
+        activeButtons.insert("right")
+        input.mouseButton("right", down: true, normX: p.0, normY: p.1)
     }
 
     override func rightMouseUp(with event: NSEvent) {
-        input?.mouseButton("right", down: false)
+        guard activeButtons.remove("right") != nil, let input else { return }
+        if let p = normalizedPoint(for: event, clamp: true) {
+            input.mouseButton("right", down: false, normX: p.0, normY: p.1)
+        } else {
+            input.mouseButton("right", down: false)
+        }
     }
 
     override func otherMouseDown(with event: NSEvent) {
-        mouseMoved(with: event)
-        input?.mouseButton("middle", down: true)
+        window?.makeFirstResponder(self)
+        guard let input, let p = normalizedPoint(for: event) else { return }
+        activeButtons.insert("middle")
+        input.mouseButton("middle", down: true, normX: p.0, normY: p.1)
     }
 
     override func otherMouseUp(with event: NSEvent) {
-        input?.mouseButton("middle", down: false)
+        guard activeButtons.remove("middle") != nil, let input else { return }
+        if let p = normalizedPoint(for: event, clamp: true) {
+            input.mouseButton("middle", down: false, normX: p.0, normY: p.1)
+        } else {
+            input.mouseButton("middle", down: false)
+        }
     }
 
     override func scrollWheel(with event: NSEvent) {
-        input?.scroll(deltaY: event.scrollingDeltaY)
+        guard let input else { return }
+        if event.hasPreciseScrollingDeltas {
+            // Let Android's own fling physics handle inertia after fingers lift.
+            guard event.momentumPhase.isEmpty else { return }
+            guard let rect = imageRect(), rect.width > 0, rect.height > 0 else { return }
+
+            switch event.phase {
+            case .began:
+                guard let p = normalizedPoint(for: event) else { return }
+                isTrackpadScrolling = true
+                input.trackpadScrollBegan(normX: p.0, normY: p.1)
+                input.trackpadScrollChanged(
+                    deltaNormX: Double(event.scrollingDeltaX / rect.width),
+                    deltaNormY: Double(event.scrollingDeltaY / rect.height)
+                )
+            case .changed:
+                if !isTrackpadScrolling {
+                    guard let p = normalizedPoint(for: event) else { return }
+                    isTrackpadScrolling = true
+                    input.trackpadScrollBegan(normX: p.0, normY: p.1)
+                }
+                input.trackpadScrollChanged(
+                    deltaNormX: Double(event.scrollingDeltaX / rect.width),
+                    deltaNormY: Double(event.scrollingDeltaY / rect.height)
+                )
+            case .ended, .cancelled:
+                if isTrackpadScrolling {
+                    isTrackpadScrolling = false
+                    input.trackpadScrollEnded()
+                }
+            default:
+                break
+            }
+        } else {
+            guard normalizedPoint(for: event) != nil else { return }
+            input.scroll(deltaY: event.scrollingDeltaY)
+        }
     }
 
     override func keyDown(with event: NSEvent) {

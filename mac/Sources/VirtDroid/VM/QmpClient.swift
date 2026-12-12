@@ -155,10 +155,27 @@ final class QmpClient {
         _ = try execute("input-send-event", arguments: ["events": [event]])
     }
 
+    /// Sends absolute coordinates and a button press/release atomically in one
+    /// QMP `input-send-event` batch so the guest receives both in a single HID report.
+    func mouseAction(normalizedX: Double, normalizedY: Double,
+                     button: String, down: Bool) throws {
+        let absX = max(0, min(0x7FFF, Int(normalizedX * 32767.0)))
+        let absY = max(0, min(0x7FFF, Int(normalizedY * 32767.0)))
+        let events: [[String: Any]] = [
+            ["type": "abs", "data": ["axis": "x", "value": absX]],
+            ["type": "abs", "data": ["axis": "y", "value": absY]],
+            ["type": "btn", "data": ["down": down, "button": button]],
+        ]
+        _ = try execute("input-send-event", arguments: ["events": events])
+    }
+
     func wheel(up: Bool) throws {
         let button = up ? "wheel-up" : "wheel-down"
-        try mouseButton(button, down: true)
-        try mouseButton(button, down: false)
+        let events: [[String: Any]] = [
+            ["type": "btn", "data": ["down": true, "button": button]],
+            ["type": "btn", "data": ["down": false, "button": button]],
+        ]
+        _ = try execute("input-send-event", arguments: ["events": events])
     }
 
     // MARK: Block nodes & snapshot jobs

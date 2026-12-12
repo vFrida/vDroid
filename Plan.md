@@ -92,6 +92,10 @@
   - 导入 `UTM-VM-*.zip` 创建环境时自动弹出 **Create Android VM** 配置面板，已有环境在停止态也可通过工具栏/画布 **Settings** 随时修改
   - 支持配置：名称、CPU 核数、内存（RAM）、分辨率与 DPI（含手机/平板/桌面预设与自定义）、ADB/Fastboot 转发端口、音频开关
   - 配置持久化保存在对应 `.utm/virtdroid.json`，修改分辨率/DPI 时同步更新 `vendor_boot` 命令行
+- 鼠标与触控板输入优化已完成（`VM/VMManager.swift`、`VM/QmpClient.swift`、`Input/InputController.swift`、`Display/MetalRenderer.swift`）：
+  - 移除冗余的 `usb-mouse` 设备，避免 QEMU 将 `btn`/`wheel` 路由给 `usb-mouse` 导致 Android `tablet2multitouch` 收不到点击事件
+  - 坐标与按键事件合并为单次原子 `input-send-event`，并支持拖拽边缘钳制（下拉通知栏/底部上滑手势不断触）
+  - MacBook 触控板双指上下/左右滑动转为原生触摸拖拽（保留 Android 原生惯性滚动与左右切屏）
 - 待办：音频（D-Bus Audio / 音量静音）、剪贴板、共享目录（virtio-9p）、多显示器
 
 镜像配置要点：

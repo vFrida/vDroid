@@ -415,7 +415,6 @@ final class VMManager: ObservableObject {
             "-device", "nec-usb-xhci,id=usb-bus",
             "-device", "usb-tablet,bus=usb-bus.0",
             "-device", "usb-kbd,bus=usb-bus.0",
-            "-device", "usb-mouse,bus=usb-bus.0",
             "-device", "virtio-rng-pci",
             "-device", "virtio-gpu-pci",
         ]
