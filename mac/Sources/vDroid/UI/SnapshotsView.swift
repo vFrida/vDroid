@@ -155,12 +155,10 @@ struct SnapshotsView: View {
     }
 
     private func snapshotRow(_ snapshot: VMSnapshot) -> some View {
-        let canRestore = isVMRunning ? snapshot.hasVMState : !snapshot.hasVMState
+        let canRestore = snapshot.hasVMState || !isVMRunning
         let restoreHelp: String = {
             if canRestore { return "Restore '\(snapshot.name)'" }
-            return isVMRunning
-                ? "Stop the VM to restore a disk-only snapshot"
-                : "Start the VM to restore a live snapshot"
+            return "Stop the VM to restore a disk-only snapshot"
         }()
 
         return HStack(alignment: .center, spacing: 8) {

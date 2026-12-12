@@ -223,10 +223,10 @@ struct VMConfigSheet: View {
                         }
                     }
 
-                    Toggle("Enable Audio Output (D-Bus → AVAudioEngine)", isOn: $audioEnabled)
+                    Toggle("Enable Audio Output (virtio-sound → CoreAudio)", isOn: $audioEnabled)
                 }
 
-                Section("Shared Folder (virtio-9p)") {
+                Section("Shared Folder (virtiofs)") {
                     HStack(spacing: 8) {
                         Text(sharedFolderPath.isEmpty ? "Not configured" : sharedFolderPath)
                             .font(.caption)
@@ -246,7 +246,7 @@ struct VMConfigSheet: View {
 
                     if !sharedFolderPath.isEmpty {
                         Toggle("Read-Only", isOn: $sharedFolderReadOnly)
-                        Text("Guest mount: mount -t 9p -o trans=virtio,version=9p2000.L \(VMSettings.sharedFolderMountTag) /mnt/\(VMSettings.sharedFolderMountTag)")
+                        Text("Guest mount: mount -t virtiofs \(VMSettings.sharedFolderMountTag) /mnt/\(VMSettings.sharedFolderMountTag)")
                             .font(.system(.caption2, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
@@ -302,7 +302,7 @@ struct VMConfigSheet: View {
 
     private func chooseSharedFolder() {
         let panel = NSOpenPanel()
-        panel.title = "Choose a host folder to share with Android (virtio-9p)"
+        panel.title = "Choose a host folder to share with Android (virtiofs)"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true

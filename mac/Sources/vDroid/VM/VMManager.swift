@@ -2,11 +2,7 @@ import AppKit
 import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
-
-enum DisplayLayout: Equatable, Hashable {
-    case single(Int)
-    case sideBySide
-}
+import Virtualization
 
 extension Notification.Name {
     static let vDroidPasteClipboard = Notification.Name("vDroid.pasteClipboard")
@@ -18,74 +14,51 @@ struct PendingZipImport: Identifiable {
     let initialSettings: VMSettings
 }
 
-struct VMConfig {
-    var name: String
-    var runtimeID: String
-    var image: URL
-    var memoryMB: Int = 2048
-    var cpus: Int = 4
-    var resolution: String = VMSettings.defaultResolution
-    var lcdDensity: Int = VMSettings.defaultDensity
-    var displayCount: Int = 1
-    var adbPort: Int = 5556
-    var fastbootPort: Int = 5557
-    var audioEnabled: Bool = true
-    var sharedFolderPath: String = ""
-    var sharedFolderReadOnly: Bool = false
-}
-
+/// Manages Android virtual machines natively through Apple `Virtualization.framework`
+/// (`VZVirtualMachine`), with zero QEMU, D-Bus, or Homebrew runtime dependencies.
 @MainActor
-final class VMManager: ObservableObject {
+final class VMManager: NSObject, ObservableObject, VZVirtualMachineDelegate {
     @Published private(set) var status = "Stopped"
     @Published private(set) var isRunning = false
+    @Published private(set) var isPaused = false
     @Published private(set) var isImporting = false
+    @Published private(set) var isPreparing = false
     @Published private(set) var importStatus: String?
     @Published private(set) var importError: String?
     @Published private(set) var log = ""
     @Published private(set) var imagePath = "No VM selected"
     @Published private(set) var availableVMs: [VMEntry] = []
     @Published private(set) var selectedVM: VMEntry?
+    @Published private(set) var virtualMachine: VZVirtualMachine?
+    @Published private(set) var vmIPAddress: String?
+    @Published private(set) var displayResolutionLabel = ""
+    @Published private(set) var guestPixelSize = CGSize(width: 720, height: 1280)
     @Published var pendingZipImport: PendingZipImport?
     @Published var isEditingSettings = false
-    @Published private(set) var qemuPath = ""
-    @Published private(set) var input: InputController?
 
-    @Published private(set) var displays: [DisplayBridge] = [DisplayBridge()]
-    @Published var displayLayout: DisplayLayout = .single(0)
-
-    var display: DisplayBridge {
-        switch displayLayout {
-        case .single(let idx) where idx >= 0 && idx < displays.count:
-            return displays[idx]
-        default:
-            return displays[0]
-        }
-    }
-
-    let audio = AudioBridge()
-    let clipboard = ClipboardBridge()
+    let displayHost = VZDisplayHostController()
     let serial = SerialConsole()
     let snapshots = SnapshotManager()
 
-    private var config: VMConfig?
-    private var qmp: QmpClient?
-    private var qemuProcess: Process?
-    private var dbusProcess: Process?
-    private var stateDirectory: URL?
+    private let adbForwarder = AdbPortForwarder()
+    private var ipPollTimer: Timer?
+    private var currentMAC: String?
     private var logHandle: FileHandle?
 
     private static let selectedImageKey = "vDroid.selectedImagePath"
     private static let legacySelectedImageKey = "VirtDroid.selectedImagePath"
 
-    init() {
+    override init() {
+        super.init()
         serial.onFirstData = { [weak self] in
-            self?.appendLog("serial output received")
+            self?.appendLog("serial console output received")
         }
         snapshots.onLog = { [weak self] message in
             self?.appendLog(message)
         }
-        clipboard.onLog = { [weak self] message in
-            self?.appendLog(message)
+        snapshots.onRestoreLiveSnapshot = { [weak self] snapshotDir in
+            guard let self else { return }
+            try await self.restoreLiveSnapshot(from: snapshotDir)
         }
         NotificationCenter.default.addObserver(
             forName: .vDroidPasteClipboard,
@@ -102,7 +75,7 @@ final class VMManager: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.stop()
+                self?.stopSynchronouslyForTermination()
             }
         }
     }
@@ -132,9 +105,8 @@ final class VMManager: ObservableObject {
             selectVM(first)
         } else {
             selectedVM = nil
-            config = nil
             imagePath = "No VM selected"
-            snapshots.configure(imageURL: nil, qmp: nil, snapshotDevices: [])
+            snapshots.configure(imageURL: nil, vm: nil)
         }
     }
 
@@ -148,7 +120,7 @@ final class VMManager: ObservableObject {
     }
 
     func selectVM(_ entry: VMEntry) {
-        guard !isRunning, !isImporting else { return }
+        guard !isRunning, !isImporting, !isPreparing else { return }
         let missing = VMImporter.missingFiles(inUTMBundle: entry.url)
         guard missing.isEmpty else {
             importError = VMImportError.missingRequiredFiles(missing).localizedDescription
@@ -158,33 +130,18 @@ final class VMManager: ObservableObject {
 
         importError = nil
         selectedVM = entry
-        config = VMConfig(
-            name: entry.name,
-            runtimeID: entry.runtimeID,
-            image: entry.url,
-            memoryMB: entry.settings.memoryMB,
-            cpus: entry.settings.cpus,
-            resolution: entry.settings.resolution,
-            lcdDensity: entry.settings.lcdDensity,
-            displayCount: entry.settings.displayCount,
-            adbPort: entry.settings.adbPort,
-            fastbootPort: entry.settings.fastbootPort,
-            audioEnabled: entry.settings.audioEnabled,
-            sharedFolderPath: entry.settings.sharedFolderPath,
-            sharedFolderReadOnly: entry.settings.sharedFolderReadOnly
-        )
         imagePath = entry.url.path
         logHandle = nil
         UserDefaults.standard.set(entry.url.path, forKey: Self.selectedImageKey)
-        appendLog("selected VM: \(entry.name) (\(entry.settings.cpus) vCPU, \(entry.settings.memoryMB) MB, \(entry.settings.resolution.isEmpty ? "default" : entry.settings.resolution))")
+        appendLog("selected VM: \(entry.name) (\(entry.settings.cpus) vCPU, \(entry.settings.memoryMB) MB, \(entry.settings.resolution))")
 
         refreshLibrary()
-        snapshots.configure(imageURL: entry.url, qmp: nil, snapshotDevices: [])
+        snapshots.configure(imageURL: entry.url, vm: nil)
         snapshots.refresh()
     }
 
     func importZip() {
-        guard !isRunning, !isImporting else { return }
+        guard !isRunning, !isImporting, !isPreparing else { return }
         let panel = NSOpenPanel()
         panel.title = "Select a UTM Android VM archive (UTM-VM-*.zip)"
         panel.prompt = "Configure VM…"
@@ -197,13 +154,13 @@ final class VMManager: ObservableObject {
     }
 
     func beginImportZip(from url: URL) {
-        guard !isRunning, !isImporting else { return }
+        guard !isRunning, !isImporting, !isPreparing else { return }
         let defaults = VMSettings.defaults(name: VMImporter.defaultNameForArchive(url))
         pendingZipImport = PendingZipImport(zipURL: url, initialSettings: defaults)
     }
 
     func confirmImportZip(from url: URL, settings: VMSettings) {
-        guard !isRunning, !isImporting else { return }
+        guard !isRunning, !isImporting, !isPreparing else { return }
         pendingZipImport = nil
         let fileName = url.lastPathComponent
         isImporting = true
@@ -215,13 +172,17 @@ final class VMManager: ObservableObject {
         Task {
             do {
                 let entry = try await Task.detached(priority: .userInitiated) {
-                    try VMImporter.importZip(at: url, settings: settings)
+                    try VMImporter.importZip(at: url, settings: settings) { message in
+                        Task { @MainActor in
+                            self.importStatus = message
+                        }
+                    }
                 }.value
                 self.isImporting = false
                 self.importStatus = nil
                 self.status = "Stopped"
                 self.selectVM(entry)
-                self.appendLog("created Android VM '\(entry.name)'")
+                self.appendLog("created Android VM '\(entry.name)' (APFS sparse raw)")
             } catch {
                 self.isImporting = false
                 self.importStatus = nil
@@ -233,7 +194,7 @@ final class VMManager: ObservableObject {
     }
 
     func updateSelectedVMSettings(_ settings: VMSettings) {
-        guard !isRunning, !isImporting, let current = selectedVM else { return }
+        guard !isRunning, !isImporting, !isPreparing, let current = selectedVM else { return }
         do {
             try VMImporter.saveSettings(settings, in: current.url)
             let patched = VMImporter.applyDisplayConfigIfNeeded(
@@ -243,7 +204,7 @@ final class VMManager: ObservableObject {
             )
             let updated = VMImporter.makeEntry(for: current.url, isManaged: current.isManaged)
             selectVM(updated)
-            appendLog("updated VM settings: \(settings.cpus) vCPU, \(settings.memoryMB) MB, \(settings.resolution.isEmpty ? "default" : settings.resolution), ADB:\(settings.adbPort)\(patched ? " (vendor_boot updated)" : "")")
+            appendLog("updated VM settings: \(settings.cpus) vCPU, \(settings.memoryMB) MB, \(settings.resolution), ADB:\(settings.adbPort)\(patched ? " (vendor_boot updated)" : "")")
         } catch {
             importError = "Failed to save VM settings: \(error.localizedDescription)"
             appendLog("save settings failed: \(error.localizedDescription)")
@@ -251,7 +212,7 @@ final class VMManager: ObservableObject {
     }
 
     func chooseImage() {
-        guard !isRunning, !isImporting else { return }
+        guard !isRunning, !isImporting, !isPreparing else { return }
         let panel = NSOpenPanel()
         panel.title = "Open an existing .utm bundle or UTM-VM-*.zip archive"
         panel.canChooseFiles = true
@@ -264,7 +225,7 @@ final class VMManager: ObservableObject {
 
     @discardableResult
     func openSelectedURL(_ url: URL) -> Bool {
-        guard !isRunning, !isImporting else { return false }
+        guard !isRunning, !isImporting, !isPreparing else { return false }
         switch url.pathExtension.lowercased() {
         case "zip":
             beginImportZip(from: url)
@@ -289,332 +250,395 @@ final class VMManager: ObservableObject {
         importError = nil
     }
 
+    // MARK: Lifecycle (Apple Virtualization.framework)
+
     func start() {
-        guard !isRunning, !isImporting else { return }
-        do {
-            try startVM()
-        } catch {
-            appendLog("start failed: \(error.localizedDescription)")
-            cleanup()
-            status = "Error"
+        guard !isRunning, !isImporting, !isPreparing else { return }
+        if selectedVM == nil {
+            loadInitialState()
+        }
+        guard let entry = selectedVM else {
+            importError = "请先导入 UTM-VM-*.zip 或选择 .utm 镜像"
+            return
+        }
+
+        isPreparing = true
+        importError = nil
+        status = "Preparing"
+
+        Task {
+            do {
+                if VMImporter.needsDiskConversion(in: entry.url) {
+                    self.importStatus = "Converting qcow2 disks to APFS sparse raw (one-time)…"
+                    self.appendLog("converting qcow2 disks to APFS sparse raw for Virtualization.framework")
+                    try await Task.detached(priority: .userInitiated) {
+                        try VMImporter.ensureRawDisks(in: entry.url, removeQcow2AfterConvert: false) { msg in
+                            Task { @MainActor in
+                                self.importStatus = msg
+                            }
+                        }
+                    }.value
+                }
+
+                if VMImporter.applyDisplayConfigIfNeeded(
+                    in: entry.url,
+                    resolution: entry.settings.resolution,
+                    lcdDensity: entry.settings.lcdDensity
+                ) {
+                    self.appendLog("updated vendor_boot display & console config (\(entry.settings.resolution), \(entry.settings.lcdDensity) dpi)")
+                }
+
+                self.importStatus = "Checking Android input configuration…"
+                let inputPatched = await Task.detached(priority: .userInitiated) {
+                    VMImporter.applyAppleInputPatchIfNeeded(in: entry.url)
+                }.value
+                if inputPatched {
+                    self.appendLog("patched Android tablet2multitouch for Apple Virtual USB Digitizer")
+                }
+
+                self.importStatus = nil
+                self.status = "Starting"
+                let (vm, mac, resLabel, pixelSize) = try self.buildVirtualMachine(for: entry)
+                self.virtualMachine = vm
+                self.currentMAC = mac
+                self.displayResolutionLabel = resLabel
+                self.guestPixelSize = pixelSize
+
+                try await vm.start()
+                self.isPreparing = false
+                self.isRunning = true
+                self.isPaused = false
+                self.status = "Running"
+                self.displayHost.focusDisplay()
+                self.appendLog("VM started via Apple Virtualization.framework (MAC \(mac))")
+                self.snapshots.configure(imageURL: entry.url, vm: vm)
+                self.snapshots.refresh()
+                self.startIPDiscovery(mac: mac, adbPort: entry.settings.adbPort)
+            } catch {
+                self.isPreparing = false
+                self.importStatus = nil
+                self.teardownSession()
+                self.status = "Error"
+                self.importError = error.localizedDescription
+                self.appendLog("start failed: \(error.localizedDescription)")
+            }
         }
     }
 
     func stop() {
+        guard isRunning || virtualMachine != nil else { return }
         status = "Stopping"
-        do {
-            try qmp?.quit()
-        } catch {
-            appendLog("QMP quit failed: \(error.localizedDescription)")
+        let vm = virtualMachine
+        Task {
+            if let vm, vm.canStop {
+                try? await vm.stop()
+            }
+            self.teardownSession()
+            self.status = "Stopped"
+            self.appendLog("stopped")
+            self.snapshots.refresh()
         }
-        qmp?.close()
-        qmp = nil
-        snapshots.configure(imageURL: config?.image, qmp: nil, snapshotDevices: [])
-        clipboard.stop()
-        audio.stop()
-        for bridge in displays {
-            bridge.stop()
-        }
-        displays = [DisplayBridge()]
-        displayLayout = .single(0)
-        serial.stop()
-        input = nil
-
-        if let qemuProcess, qemuProcess.isRunning {
-            qemuProcess.terminate()
-        }
-        if let dbusProcess, dbusProcess.isRunning {
-            dbusProcess.terminate()
-        }
-        qemuProcess = nil
-        dbusProcess = nil
-        isRunning = false
-        status = "Stopped"
-        appendLog("stopped")
-        snapshots.refresh()
     }
 
-    private func cleanup() {
-        try? qmp?.quit()
-        qmp?.close()
-        qmp = nil
-        snapshots.configure(imageURL: config?.image, qmp: nil, snapshotDevices: [])
-        clipboard.stop()
-        audio.stop()
-        for bridge in displays {
-            bridge.stop()
+    func togglePause() {
+        guard let vm = virtualMachine, isRunning else { return }
+        Task {
+            do {
+                if isPaused {
+                    try await vm.resume()
+                    isPaused = false
+                    status = "Running"
+                    displayHost.focusDisplay()
+                    appendLog("resumed")
+                } else {
+                    try await vm.pause()
+                    isPaused = true
+                    status = "Paused"
+                    appendLog("paused")
+                }
+            } catch {
+                appendLog("pause/resume failed: \(error.localizedDescription)")
+            }
         }
-        displays = [DisplayBridge()]
-        displayLayout = .single(0)
-        serial.stop()
-        input = nil
-        if let qemuProcess, qemuProcess.isRunning {
-            qemuProcess.terminate()
-        }
-        if let dbusProcess, dbusProcess.isRunning {
-            dbusProcess.terminate()
-        }
-        qemuProcess = nil
-        dbusProcess = nil
-        isRunning = false
     }
 
     func reset() {
-        do {
-            try qmp?.reset()
-            status = "Running"
-            appendLog("reset")
-        } catch {
-            appendLog("reset failed: \(error.localizedDescription)")
+        guard isRunning, selectedVM != nil else { return }
+        status = "Restarting"
+        let vm = virtualMachine
+        Task {
+            if let vm, vm.canStop {
+                try? await vm.stop()
+            }
+            self.teardownSession()
+            self.appendLog("resetting VM")
+            self.start()
         }
     }
 
     func pasteClipboard() {
-        guard isRunning else { return }
-        clipboard.pasteHostClipboard(into: input)
+        guard isRunning, !isPaused else { return }
+        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
+            appendLog("clipboard paste skipped: macOS clipboard is empty")
+            return
+        }
+        let sent = displayHost.typeText(text)
+        if sent == 0 {
+            appendLog("clipboard paste: no printable ASCII characters to type")
+        } else if sent < text.count {
+            appendLog("pasted \(sent)/\(text.count) ASCII characters from clipboard")
+        } else {
+            appendLog("pasted \(sent) characters from clipboard")
+        }
     }
 
     func saveScreenshot() {
+        guard isRunning else { return }
         let panel = NSSavePanel()
         panel.title = "Save screenshot"
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = "vDroid-\(Self.screenshotFormatter.string(from: Date())).png"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            try display.saveSnapshot(to: url)
+            try displayHost.saveScreenshot(to: url)
             appendLog("screenshot: \(url.path)")
         } catch {
             appendLog("screenshot failed: \(error.localizedDescription)")
         }
     }
 
-    private func startVM() throws {
-        if config == nil {
-            loadInitialState()
-        }
-        guard let config else {
-            throw NSError(domain: "vDroid", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "请先导入 UTM-VM-*.zip 或选择 .utm 镜像"])
-        }
+    // MARK: Live Snapshot Restore
 
-        let dataDirectory = config.image.appendingPathComponent("Data")
-        let vda = dataDirectory.appendingPathComponent("vda.qcow2")
-        let vdb = dataDirectory.appendingPathComponent("vdb.qcow2")
-        let efiVars = dataDirectory.appendingPathComponent("efi_vars.fd")
-        for file in [vda, vdb, efiVars] {
-            guard FileManager.default.fileExists(atPath: file.path) else {
-                throw NSError(domain: "vDroid", code: 2,
-                              userInfo: [NSLocalizedDescriptionKey: "缺少 \(file.lastPathComponent)"])
-            }
+    private func restoreLiveSnapshot(from snapshotDir: URL) async throws {
+        guard let entry = selectedVM else {
+            throw SnapshotError.noImage
+        }
+        let stateURL = snapshotDir.appendingPathComponent(SnapshotManager.stateFileName)
+        guard FileManager.default.fileExists(atPath: stateURL.path) else {
+            throw SnapshotError.snapshotCorrupt("Missing state.vzvmsave in snapshot.")
         }
 
-        if VMImporter.applyDisplayConfigIfNeeded(
-            in: config.image,
-            resolution: config.resolution,
-            lcdDensity: config.lcdDensity
-        ) {
-            appendLog("updated vendor_boot display config (\(config.resolution.isEmpty ? "default" : config.resolution), \(config.lcdDensity) dpi)")
+        if let existingVM = virtualMachine, existingVM.canStop {
+            try? await existingVM.stop()
         }
+        teardownSession()
 
-        let state = try makeStateDirectory(name: config.name)
-        stateDirectory = state
-        // Keep the socket directory name short so Unix socket paths stay well
-        // below macOS's 104-byte sockaddr_un.sun_path limit even for long VM names.
-        let runtime = FileManager.default.temporaryDirectory
-            .appendingPathComponent("vd-\(config.runtimeID)", isDirectory: true)
-        try FileManager.default.createDirectory(at: runtime, withIntermediateDirectories: true)
-        let busPath = runtime.appendingPathComponent("bus.sock").path
-        let qmpPath = runtime.appendingPathComponent("qmp.sock").path
-        let serialPath = runtime.appendingPathComponent("serial.log").path
-        let serialSocketPath = runtime.appendingPathComponent("serial.sock").path
-        let qemuLogPath = state.appendingPathComponent("qemu.log").path
-        let dbusLogPath = state.appendingPathComponent("dbus.log").path
-        for path in [busPath, qmpPath, serialSocketPath, serialPath] {
-            try? FileManager.default.removeItem(atPath: path)
-        }
-        FileManager.default.createFile(atPath: qemuLogPath, contents: nil)
-        FileManager.default.createFile(atPath: dbusLogPath, contents: nil)
+        try await Task.detached(priority: .userInitiated) {
+            try SnapshotManager.cloneDisks(
+                from: snapshotDir,
+                to: entry.url.appendingPathComponent("Data")
+            )
+        }.value
 
-        status = "Starting dbus"
-        appendLog("starting private dbus")
+        let (vm, mac, resLabel, pixelSize) = try buildVirtualMachine(for: entry)
+        virtualMachine = vm
+        currentMAC = mac
+        displayResolutionLabel = resLabel
+        guestPixelSize = pixelSize
 
-        let dbus = Process()
-        dbus.executableURL = URL(fileURLWithPath: Self.dbusDaemonPath())
-        var dbusArgs: [String] = []
-        if let dbusConfig = Self.dbusConfigPath() {
-            dbusArgs.append("--config-file=\(dbusConfig)")
+        try await vm.restoreMachineStateFrom(url: stateURL)
+        try await vm.resume()
+        isRunning = true
+        isPaused = false
+        status = "Running"
+        displayHost.focusDisplay()
+        snapshots.configure(imageURL: entry.url, vm: vm)
+        startIPDiscovery(mac: mac, adbPort: entry.settings.adbPort)
+    }
+
+    // MARK: VZVirtualMachine Configuration
+
+    private func buildVirtualMachine(for entry: VMEntry) throws -> (VZVirtualMachine, String, String, CGSize) {
+        let settings = entry.settings
+        let dataDir = entry.url.appendingPathComponent("Data", isDirectory: true)
+        let stateDir = try makeStateDirectory(name: entry.name)
+
+        let efiVarsURL = dataDir.appendingPathComponent("efi_vars_vz.bin")
+        let efiStore: VZEFIVariableStore
+        if FileManager.default.fileExists(atPath: efiVarsURL.path) {
+            efiStore = VZEFIVariableStore(url: efiVarsURL)
         } else {
-            dbusArgs.append("--session")
+            efiStore = try VZEFIVariableStore(creatingVariableStoreAt: efiVarsURL)
         }
-        dbusArgs.append(contentsOf: [
-            "--address=unix:path=\(busPath)",
-            "--nofork",
-            "--print-pid",
-        ])
-        dbus.arguments = dbusArgs
-        dbus.standardOutput = try FileHandle(forWritingTo: URL(fileURLWithPath: dbusLogPath))
-        dbus.standardError = dbus.standardOutput
-        try dbus.run()
-        dbusProcess = dbus
-        try waitForSocket(busPath, timeout: 3, process: dbus, logPath: dbusLogPath, processName: "dbus-daemon")
 
-        status = "Starting QEMU"
-        appendLog("starting qemu")
+        let bootLoader = VZEFIBootLoader()
+        bootLoader.variableStore = efiStore
 
-        let efiIsQcow2 = SnapshotManager.isQcow2File(efiVars)
-        let efiVarsDrive = efiIsQcow2
-            ? "if=pflash,unit=1,file=\(efiVars.path),format=qcow2,node-name=efi-vars-node"
-            : "if=pflash,unit=1,file=\(efiVars.path)"
-        let snapshotDevices = efiIsQcow2
-            ? ["efi-vars-node", "vda-node", "vdb-node"]
-            : ["vda-node", "vdb-node"]
+        let platform = VZGenericPlatformConfiguration()
+        platform.machineIdentifier = try VMImporter.loadOrCreateMachineIdentifier(in: entry.url)
 
-        let qemu = Process()
-        qemu.executableURL = URL(fileURLWithPath: Self.qemuBinaryPath())
-        qemu.currentDirectoryURL = dataDirectory
-        let displayCount = max(1, min(4, config.displayCount))
-        let gpuDevice = displayCount > 1
-            ? "virtio-gpu-pci,max_outputs=\(displayCount)"
-            : "virtio-gpu-pci"
+        let config = VZVirtualMachineConfiguration()
+        config.platform = platform
+        config.bootLoader = bootLoader
+        config.cpuCount = max(
+            VZVirtualMachineConfiguration.minimumAllowedCPUCount,
+            min(VZVirtualMachineConfiguration.maximumAllowedCPUCount, settings.cpus)
+        )
+        let requestedBytes = UInt64(settings.memoryMB) * 1024 * 1024
+        config.memorySize = max(
+            VZVirtualMachineConfiguration.minimumAllowedMemorySize,
+            min(VZVirtualMachineConfiguration.maximumAllowedMemorySize, requestedBytes)
+        )
 
-        var qemuArgs = [
-            "-machine", "virt",
-            "-accel", "hvf",
-            "-cpu", "host",
-            "-m", "\(config.memoryMB)",
-            "-smp", "\(config.cpus)",
+        // VirtIO block disks (APFS sparse raw)
+        let vdaURL = dataDir.appendingPathComponent("vda.raw")
+        let vdbURL = dataDir.appendingPathComponent("vdb.raw")
+        let vdaAttach = try VZDiskImageStorageDeviceAttachment(url: vdaURL, readOnly: false)
+        let vdbAttach = try VZDiskImageStorageDeviceAttachment(url: vdbURL, readOnly: false)
+        config.storageDevices = [
+            VZVirtioBlockDeviceConfiguration(attachment: vdaAttach),
+            VZVirtioBlockDeviceConfiguration(attachment: vdbAttach),
         ]
-        if let qemuShareDir = Self.qemuShareDirectory() {
-            qemuArgs.append(contentsOf: ["-L", qemuShareDir])
+
+        // VirtIO graphics (1..4 scanouts)
+        let (width, height) = Self.parseResolution(settings.resolution)
+        let displayCount = max(1, min(4, settings.displayCount))
+        let graphics = VZVirtioGraphicsDeviceConfiguration()
+        graphics.scanouts = (0..<displayCount).map { _ in
+            VZVirtioGraphicsScanoutConfiguration(widthInPixels: width, heightInPixels: height)
         }
-        qemuArgs.append(contentsOf: [
-            "-drive", "if=pflash,unit=0,file=\(Self.efiCodePath()),file.locking=off,format=raw,readonly=on",
-            "-drive", efiVarsDrive,
-            "-drive", "file=\(vda.path),if=none,id=vda,node-name=vda-node,format=qcow2,discard=unmap,detect-zeroes=unmap",
-            "-drive", "file=\(vdb.path),if=none,id=vdb,node-name=vdb-node,format=qcow2,discard=unmap,detect-zeroes=unmap",
-            "-device", "virtio-blk-pci,drive=vda,bootindex=0",
-            "-device", "virtio-blk-pci,drive=vdb,bootindex=1",
-            "-device", "virtio-net-pci,netdev=net0",
-            "-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:\(config.adbPort)-:5555,hostfwd=tcp:127.0.0.1:\(config.fastbootPort)-:5554",
-            "-device", "nec-usb-xhci,id=usb-bus",
-            "-device", "usb-tablet,bus=usb-bus.0",
-            "-device", "usb-kbd,bus=usb-bus.0",
-            "-device", "virtio-rng-pci",
-            "-device", gpuDevice,
-            "-device", "virtio-serial-pci",
-            "-chardev", "qemu-vdagent,id=ch1,name=vdagent,clipboard=on",
-            "-device", "virtserialport,chardev=ch1,name=com.redhat.spice.0",
-        ])
-        if config.audioEnabled {
-            qemuArgs.append(contentsOf: [
-                "-device", "intel-hda",
-                "-device", "hda-output,audiodev=audio0",
-                "-audiodev", "dbus,id=audio0",
-            ])
+        config.graphicsDevices = [graphics]
+
+        // Serial console (virtio-console hvc0)
+        let serialLogURL = stateDir.appendingPathComponent("serial.log")
+        let handles = serial.attach(logFileURL: serialLogURL)
+        let serialPort = VZVirtioConsoleDeviceSerialPortConfiguration()
+        serialPort.attachment = VZFileHandleSerialPortAttachment(
+            fileHandleForReading: handles.guestRead,
+            fileHandleForWriting: handles.guestWrite
+        )
+        config.serialPorts = [serialPort]
+
+        // Network (Apple vmnet NAT + stable MAC for ADB discovery)
+        let net = VZVirtioNetworkDeviceConfiguration()
+        let mac = VMImporter.loadOrCreateMACAddress(in: entry.url)
+        net.macAddress = mac
+        net.attachment = VZNATNetworkDeviceAttachment()
+        config.networkDevices = [net]
+
+        // Audio (virtio-sound → CoreAudio)
+        if settings.audioEnabled {
+            let sound = VZVirtioSoundDeviceConfiguration()
+            let outputStream = VZVirtioSoundDeviceOutputStreamConfiguration()
+            outputStream.sink = VZHostAudioOutputStreamSink()
+            sound.streams = [outputStream]
+            config.audioDevices = [sound]
         }
-        let sharedPath = config.sharedFolderPath.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Input (USB absolute digitizer + USB keyboard)
+        config.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
+        config.keyboards = [VZUSBKeyboardConfiguration()]
+
+        // Entropy + Memory Ballooning
+        config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+        config.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
+
+        // Shared Folder (virtiofs)
+        let sharedPath = settings.sharedFolderPath.trimmingCharacters(in: .whitespacesAndNewlines)
         if !sharedPath.isEmpty {
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: sharedPath, isDirectory: &isDir), isDir.boolValue {
-                let escaped = sharedPath.replacingOccurrences(of: ",", with: ",,")
-                var fsdev = "local,id=fsdev0,path=\(escaped),security_model=mapped-xattr"
-                if config.sharedFolderReadOnly {
-                    fsdev += ",readonly=on"
-                }
-                qemuArgs.append(contentsOf: [
-                    "-fsdev", fsdev,
-                    "-device", "virtio-9p-pci,fsdev=fsdev0,mount_tag=\(VMSettings.sharedFolderMountTag)",
-                ])
-                appendLog("shared folder (9p tag=\(VMSettings.sharedFolderMountTag)\(config.sharedFolderReadOnly ? ", ro" : "")): \(sharedPath)")
+                let sharedDir = VZSharedDirectory(
+                    url: URL(fileURLWithPath: sharedPath),
+                    readOnly: settings.sharedFolderReadOnly
+                )
+                let fs = VZVirtioFileSystemDeviceConfiguration(tag: VMSettings.sharedFolderMountTag)
+                fs.share = VZSingleDirectoryShare(directory: sharedDir)
+                config.directorySharingDevices = [fs]
+                appendLog("shared folder (virtiofs tag=\(VMSettings.sharedFolderMountTag)\(settings.sharedFolderReadOnly ? ", ro" : "")): \(sharedPath)")
             } else {
                 appendLog("shared folder skipped (not found): \(sharedPath)")
             }
         }
-        let displayArg = config.audioEnabled
-            ? "dbus,addr=unix:path=\(busPath),gl=off,audiodev=audio0"
-            : "dbus,addr=unix:path=\(busPath),gl=off"
-        qemuArgs.append(contentsOf: [
-            "-display", displayArg,
-            "-qmp", "unix:\(qmpPath),server=on,wait=off",
-            "-chardev", "socket,id=serial0,path=\(serialSocketPath),server=on,wait=off,logfile=\(serialPath),logappend=on",
-            "-serial", "chardev:serial0",
-            "-pidfile", runtime.appendingPathComponent("qemu.pid").path,
-        ])
-        qemu.arguments = qemuArgs
-        qemu.standardOutput = try FileHandle(forWritingTo: URL(fileURLWithPath: qemuLogPath))
-        qemu.standardError = qemu.standardOutput
-        try qemu.run()
-        qemuProcess = qemu
-        qemuPath = qmpPath
 
-        serial.start(socketPath: serialSocketPath)
-        appendLog("serial console: \(serialSocketPath)")
+        try config.validate()
+        let vm = VZVirtualMachine(configuration: config)
+        vm.delegate = self
 
-        try waitForSocket(qmpPath, timeout: 15, process: qemu, logPath: qemuLogPath)
+        let label = displayCount > 1 ? "\(width)x\(height) ×\(displayCount)" : "\(width)x\(height)"
+        return (vm, mac.string, label, CGSize(width: width, height: height))
+    }
 
-        if !qemu.isRunning {
-            throw Self.processExitedError(name: "QEMU", process: qemu, logPath: qemuLogPath)
+    // MARK: VZVirtualMachineDelegate
+
+    nonisolated func guestDidStop(_ virtualMachine: VZVirtualMachine) {
+        Task { @MainActor in
+            guard self.virtualMachine === virtualMachine else { return }
+            self.teardownSession()
+            self.status = "Stopped"
+            self.appendLog("guest stopped")
+            self.snapshots.refresh()
         }
+    }
 
-        let client = QmpClient()
-        do {
-            try client.connect(path: qmpPath)
-        } catch {
-            if !qemu.isRunning {
-                throw Self.processExitedError(name: "QEMU", process: qemu, logPath: qemuLogPath)
-            }
-            throw error
+    nonisolated func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
+        Task { @MainActor in
+            guard self.virtualMachine === virtualMachine else { return }
+            self.teardownSession()
+            self.status = "Error"
+            self.importError = error.localizedDescription
+            self.appendLog("guest stopped with error: \(error.localizedDescription)")
         }
-        qmp = client
-        let qemuStatus = try client.queryStatus()
-        appendLog("qemu status: \(qemuStatus)")
+    }
 
-        snapshots.configure(imageURL: config.image, qmp: client,
-                            snapshotDevices: snapshotDevices, vmstateNode: "vda-node")
-        snapshots.refresh()
+    // MARK: Network / ADB Discovery
 
-        let busAddress = "unix:path=\(busPath)"
-        let bridges = (0..<displayCount).map { _ in DisplayBridge() }
-        displays = bridges
-        displayLayout = displayCount > 1 ? .sideBySide : .single(0)
+    private func startIPDiscovery(mac: String, adbPort: Int) {
+        ipPollTimer?.invalidate()
+        vmIPAddress = nil
 
-        try bridges[0].start(busAddress: busAddress, consolePath: "/org/qemu/Display1/Console_0")
-        appendLog("display 1 listener registered (Console_0)")
-
-        let (resW, resH) = Self.parseResolution(config.resolution)
-        if displayCount > 1 {
-            for idx in 1..<displayCount {
-                let path = "/org/qemu/Display1/Console_\(idx)"
+        let check: () -> Void = { [weak self] in
+            guard let self, self.isRunning else { return }
+            guard let ip = AdbPortForwarder.lookupIPAddress(forMAC: mac) else { return }
+            if self.vmIPAddress != ip {
+                self.vmIPAddress = ip
                 do {
-                    try bridges[idx].start(busAddress: busAddress, consolePath: path)
-                    try? bridges[idx].setUIInfo(width: resW, height: resH)
-                    appendLog("display \(idx + 1) listener registered (Console_\(idx))")
+                    try self.adbForwarder.start(localPort: adbPort, targetIP: ip, targetPort: 5555)
+                    self.appendLog("VM IP: \(ip) — ADB ready at 127.0.0.1:\(adbPort) (or \(ip):5555)")
                 } catch {
-                    appendLog("display \(idx + 1) listener failed: \(error.localizedDescription)")
+                    self.appendLog("VM IP: \(ip) (local forward :\(adbPort) failed: \(error.localizedDescription); connect via \(ip):5555)")
+                }
+                self.ipPollTimer?.invalidate()
+                self.ipPollTimer = nil
+            }
+        }
+
+        check()
+        if vmIPAddress == nil {
+            ipPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { _ in
+                Task { @MainActor in
+                    check()
                 }
             }
         }
+    }
 
-        if config.audioEnabled {
-            do {
-                try audio.start(busAddress: busAddress)
-                appendLog("audio listener registered")
-            } catch {
-                appendLog("audio listener failed: \(error.localizedDescription)")
-            }
+    // MARK: Cleanup & Logs
+
+    private func teardownSession() {
+        ipPollTimer?.invalidate()
+        ipPollTimer = nil
+        adbForwarder.stop()
+        serial.stop()
+        virtualMachine = nil
+        currentMAC = nil
+        vmIPAddress = nil
+        displayResolutionLabel = ""
+        isRunning = false
+        isPaused = false
+        snapshots.configure(imageURL: selectedVM?.url, vm: nil)
+    }
+
+    private func stopSynchronouslyForTermination() {
+        ipPollTimer?.invalidate()
+        ipPollTimer = nil
+        adbForwarder.stop()
+        serial.stop()
+        if let vm = virtualMachine, vm.canStop {
+            vm.stop { _ in }
         }
-
-        do {
-            try clipboard.start(busAddress: busAddress)
-            appendLog("clipboard listener registered")
-        } catch {
-            appendLog("clipboard listener failed: \(error.localizedDescription)")
-        }
-
-        input = InputController(client: client)
-
-        isRunning = true
-        status = "Running"
+        virtualMachine = nil
+        isRunning = false
     }
 
     private func makeStateDirectory(name: String) throws -> URL {
@@ -631,35 +655,6 @@ final class VMManager: ObservableObject {
         return base
     }
 
-    private func waitForSocket(_ path: String, timeout: TimeInterval,
-                               process: Process? = nil, logPath: String? = nil,
-                               processName: String = "QEMU") throws {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if let process, !process.isRunning {
-                throw Self.processExitedError(name: processName, process: process, logPath: logPath)
-            }
-            if FileManager.default.fileExists(atPath: path) {
-                return
-            }
-            Thread.sleep(forTimeInterval: 0.1)
-        }
-        throw NSError(domain: "vDroid", code: 3,
-                      userInfo: [NSLocalizedDescriptionKey: "等待 socket 超时: \(path)"])
-    }
-
-    private static func processExitedError(name: String, process: Process, logPath: String?) -> NSError {
-        var detail = "\(name) exited early (status \(process.terminationStatus))"
-        if let logPath,
-           let text = try? String(contentsOfFile: logPath, encoding: .utf8) {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                detail = trimmed
-            }
-        }
-        return NSError(domain: "vDroid", code: 4, userInfo: [NSLocalizedDescriptionKey: detail])
-    }
-
     private func appendLog(_ line: String) {
         let timestamp = Self.timeFormatter.string(from: Date())
         let message = "[\(timestamp)] \(line)\n"
@@ -668,6 +663,14 @@ final class VMManager: ObservableObject {
             log = String(log.suffix(20000))
         }
         logHandle?.write(Data(message.utf8))
+    }
+
+    private static func parseResolution(_ value: String) -> (Int, Int) {
+        let parts = value.lowercased().split(separator: "x")
+        if parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]), w > 0, h > 0 {
+            return (w, h)
+        }
+        return (720, 1280)
     }
 
     private static let timeFormatter: DateFormatter = {
@@ -681,63 +684,4 @@ final class VMManager: ObservableObject {
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         return formatter
     }()
-
-    private static func parseResolution(_ value: String) -> (Int, Int) {
-        let parts = value.lowercased().split(separator: "x")
-        if parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]), w > 0, h > 0 {
-            return (w, h)
-        }
-        return (720, 1280)
-    }
-
-    private static func bundledHelperPath(_ name: String) -> String? {
-        let url = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Helpers/\(name)")
-        return FileManager.default.isExecutableFile(atPath: url.path) ? url.path : nil
-    }
-
-    private static func qemuBinaryPath() -> String {
-        if let bundled = bundledHelperPath("qemu-system-aarch64") { return bundled }
-        for path in ["/opt/homebrew/bin/qemu-system-aarch64", "/usr/local/bin/qemu-system-aarch64"] {
-            if FileManager.default.isExecutableFile(atPath: path) { return path }
-        }
-        return "/opt/homebrew/bin/qemu-system-aarch64"
-    }
-
-    private static func dbusDaemonPath() -> String {
-        if let bundled = bundledHelperPath("dbus-daemon") { return bundled }
-        for path in ["/opt/homebrew/bin/dbus-daemon", "/usr/local/bin/dbus-daemon"] {
-            if FileManager.default.isExecutableFile(atPath: path) { return path }
-        }
-        return "/opt/homebrew/bin/dbus-daemon"
-    }
-
-    private static func dbusConfigPath() -> String? {
-        let bundled = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Resources/dbus-session.conf").path
-        return FileManager.default.fileExists(atPath: bundled) ? bundled : nil
-    }
-
-    private static func qemuShareDirectory() -> String? {
-        let bundled = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Resources/qemu").path
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: bundled, isDirectory: &isDir), isDir.boolValue {
-            return bundled
-        }
-        return nil
-    }
-
-    private static func efiCodePath() -> String {
-        let bundled = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Resources/qemu/edk2-aarch64-code.fd").path
-        if FileManager.default.fileExists(atPath: bundled) { return bundled }
-        for path in [
-            "/opt/homebrew/share/qemu/edk2-aarch64-code.fd",
-            "/usr/local/share/qemu/edk2-aarch64-code.fd",
-        ] {
-            if FileManager.default.fileExists(atPath: path) { return path }
-        }
-        return "/opt/homebrew/share/qemu/edk2-aarch64-code.fd"
-    }
 }

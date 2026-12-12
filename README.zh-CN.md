@@ -2,17 +2,17 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-vDroid 是一个原生 macOS 应用，在单窗口内直接运行现有的 UTM/QEMU Android
-镜像（例如 Android 16 / EvolutionX 16 的 virtio 镜像），不需要独立的 QEMU
-窗口，也不需要 VNC 客户端。
+vDroid 是一个纯 Swift 原生 macOS 应用（~3 MB，**零外部依赖**），基于 **Apple `Virtualization.framework`**（`VZVirtualMachine`）在单窗口内直接运行现有的 UTM/QEMU Android 16 镜像（如 EvolutionX 16 `virtio_arm64`）。
 
-只通过 QEMU 官方接口驱动：
+**无需 QEMU、无需 `dbus-daemon`、无需 Homebrew、无需 VNC**：
 
-- **QMP**（Unix socket 上的 JSON）负责生命周期与输入
-- **QEMU D-Bus display**（`org.qemu.Display1`）负责共享内存显示
+- **纯 Swift `Qcow2Converter`**：导入 `UTM-VM-*.zip` 时自动将 `.qcow2` 转为 APFS 稀疏 `.raw` 镜像并自动修补无头显示参数
+- **原生 `VZVirtualMachineView`**：硬件加速显示、鼠标/触控板/键盘输入、暂停/恢复与 PNG 截图
+- **内置 ADB 本地转发**：自动从 `vmnet` 租约发现 VM IP，并用 `Network.framework` 转发 `127.0.0.1:<adbPort>` → `<vmIP>:5555`
+- **APFS 瞬时快照**：`clonefile()` 零拷贝磁盘快照 + macOS 14 `saveMachineStateTo`/`restoreMachineStateFrom` 实时内存快照
+- **原生 VirtIO 外设**：`virtio-gpu`（1–4 屏）、`virtio-sound`（CoreAudio）、`virtiofs` 共享目录、`virtio-console` 串口日志与内存气球回收
 
-> 状态：**Phase 1 MVP**。内嵌显示、启动/停止/重置、镜像选择、键盘/鼠标/滚轮
-> 输入已可用；Metal 渲染、快照、音频 UI、剪贴板、分发打包仍在进行中。
+> 状态：**v0.2.0 — 纯 Swift Apple `Virtualization.framework`**。零第三方库，`vDroid.app` 仅 3.0 MB（`vDroid-0.2.0.dmg` 仅 2.1 MB）。
 
 ## 功能
 
@@ -49,41 +49,21 @@ vDroid.app (SwiftUI)
 ## 环境要求
 
 - macOS 14 或更新，**Apple Silicon**
-- Xcode Command Line Tools / Swift 5.9+
-- 支持 D-Bus display 的 Homebrew QEMU（`qemu-system-aarch64`，实测 11.1.4）
-- Homebrew `dbus-daemon`
-- Homebrew glib（`glib`、`gio`、`gobject`）与 gettext —— 显示桥依赖
-- edk2 aarch64 固件（`edk2-aarch64-code.fd`，随 QEMU 提供）
-
-安装运行时依赖：
-
-```sh
-brew install qemu dbus glib gettext
-```
+- 源码构建仅需 Xcode Command Line Tools / Swift 5.9+（**不需要安装任何 Homebrew 依赖**）
 
 ## 构建
 
 ```sh
 cd mac
-./build.sh                        # 自包含 release .app -> mac/build/vDroid.app
-./build.sh --dmg                  # 同时生成含 /Applications 快捷方式的 build/vDroid-<ver>.dmg
-./build.sh --debug --no-bundle-runtime  # 本地快速开发构建（运行时用 Homebrew QEMU/dbus）
+./build.sh                        # release .app -> mac/build/vDroid.app (~3 MB)
+./build.sh --dmg                  # 同时生成拖拽安装镜像 build/vDroid-0.2.0.dmg (~2.1 MB)
+./build.sh --debug                # debug 构建
 ./build.sh --sign "Developer ID Application: ..."
 ./scripts/notarize.sh --sign "Developer ID Application: ..." --profile "vdroid-notary"
 ```
 
-`build.sh` 会编译 Swift Package，将 `qemu-system-aarch64`、`qemu-img`、`dbus-daemon`、
-`edk2-aarch64-code.fd`、`keymaps` 及私有 `dbus-session.conf` 打进 `.app`，把全部非系统
-dylib 递归打包到 `Contents/Frameworks` 并改写为 `@rpath`（自动校验 0 条 Homebrew 外部依赖），
-为内置 QEMU 签入 `com.apple.security.hypervisor` 权限并通过 `codesign --verify --deep --strict`。
-
-开发时也可以直接用 SwiftPM（自动回退到 Homebrew QEMU/dbus）：
-
-```sh
-cd mac
-swift build
-swift run vDroid
-```
+`build.sh` 会编译纯 Swift Package、写入 `AppIcon.icns`、签入 `com.apple.security.virtualization`
+权限（真实 Developer ID 自动开启 Hardened Runtime）并通过 `codesign --verify --deep --strict`。
 
 ## 运行
 

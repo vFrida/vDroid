@@ -18,7 +18,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SIGN_ID=""
 NOTARY_PROFILE=""
-VERSION="0.1.0"
+VERSION="0.2.0"
 
 while [ $# -gt 0 ]; do
     case "$1" in

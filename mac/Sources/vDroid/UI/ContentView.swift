@@ -12,7 +12,6 @@ struct ContentView: View {
         VStack(spacing: 0) {
             VMToolbar(
                 manager: manager,
-                audio: manager.audio,
                 snapshots: manager.snapshots,
                 viewOptions: viewOptions
             )
@@ -22,7 +21,7 @@ struct ContentView: View {
             }
             Divider()
             HSplitView {
-                MultiDisplayPane(
+                DisplayPane(
                     manager: manager,
                     options: viewOptions,
                     isDropTargeted: isDropTargeted
@@ -93,7 +92,7 @@ struct ContentView: View {
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        guard !manager.isRunning, !manager.isImporting else { return false }
+        guard !manager.isRunning, !manager.isImporting, !manager.isPreparing else { return false }
         guard let provider = providers.first(where: {
             $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
         }) else {
@@ -171,29 +170,19 @@ private enum SidePanel: String, CaseIterable, Identifiable {
 
 private struct VMToolbar: View {
     @ObservedObject var manager: VMManager
-    @ObservedObject var audio: AudioBridge
     @ObservedObject var snapshots: SnapshotManager
     @ObservedObject var viewOptions: DisplayViewOptions
-    @State private var showAudioPopover = false
 
     private var isBusy: Bool {
-        manager.isImporting || snapshots.isBusy
-    }
-
-    private var speakerIcon: String {
-        if audio.isMuted || audio.volume <= 0.001 {
-            return "speaker.slash.fill"
-        } else if audio.volume < 0.5 {
-            return "speaker.wave.1.fill"
-        } else {
-            return "speaker.wave.2.fill"
-        }
+        manager.isImporting || manager.isPreparing || snapshots.isBusy
     }
 
     var body: some View {
         HStack(spacing: 10) {
             Button("Start") { manager.start() }
                 .disabled(manager.isRunning || manager.selectedVM == nil || isBusy)
+            Button(manager.isPaused ? "Resume" : "Pause") { manager.togglePause() }
+                .disabled(!manager.isRunning || isBusy)
             Button("Stop") { manager.stop() }
                 .disabled(!manager.isRunning || isBusy)
             Button("Reset") { manager.reset() }
@@ -230,7 +219,7 @@ private struct VMToolbar: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
-            .frame(maxWidth: 240)
+            .frame(maxWidth: 220)
             .disabled(manager.isRunning || isBusy)
 
             Button("Import .zip…") { manager.importZip() }
@@ -242,7 +231,7 @@ private struct VMToolbar: View {
                 Label("Settings", systemImage: "slider.horizontal.3")
             }
             .disabled(manager.isRunning || manager.selectedVM == nil || isBusy)
-            .help("Configure CPU, memory, display resolution, and ports")
+            .help("Configure CPU, memory, display resolution, shared folder, and ADB port")
 
             Button("Screenshot…") { manager.saveScreenshot() }
                 .disabled(!manager.isRunning)
@@ -253,67 +242,8 @@ private struct VMToolbar: View {
                 Image(systemName: "doc.on.clipboard")
                     .frame(width: 16)
             }
-            .disabled(!manager.isRunning)
+            .disabled(!manager.isRunning || manager.isPaused)
             .help("Paste macOS clipboard into focused Android field (⌘⇧V)")
-
-            Button {
-                showAudioPopover.toggle()
-            } label: {
-                Image(systemName: speakerIcon)
-                    .frame(width: 16)
-            }
-            .disabled(!manager.isRunning || !(manager.selectedVM?.settings.audioEnabled ?? true))
-            .help("Audio volume and mute")
-            .popover(isPresented: $showAudioPopover, arrowEdge: .bottom) {
-                HStack(spacing: 10) {
-                    Button {
-                        audio.toggleMute()
-                    } label: {
-                        Image(systemName: speakerIcon)
-                            .frame(width: 18)
-                    }
-                    .buttonStyle(.borderless)
-                    .help(audio.isMuted ? "Unmute" : "Mute")
-
-                    Slider(value: $audio.volume, in: 0...1)
-                        .frame(width: 130)
-                        .disabled(audio.isMuted)
-
-                    Text("\(Int((audio.isMuted ? 0 : audio.volume) * 100))%")
-                        .font(.system(.caption, design: .monospaced))
-                        .frame(width: 34, alignment: .trailing)
-                }
-                .padding(12)
-            }
-
-            if manager.displays.count > 1 {
-                Menu {
-                    Button {
-                        manager.displayLayout = .sideBySide
-                    } label: {
-                        if manager.displayLayout == .sideBySide {
-                            Label("Side by Side", systemImage: "checkmark")
-                        } else {
-                            Text("Side by Side")
-                        }
-                    }
-                    Divider()
-                    ForEach(0..<manager.displays.count, id: \.self) { idx in
-                        Button {
-                            manager.displayLayout = .single(idx)
-                        } label: {
-                            if manager.displayLayout == .single(idx) {
-                                Label("Display \(idx + 1)", systemImage: "checkmark")
-                            } else {
-                                Text("Display \(idx + 1)")
-                            }
-                        }
-                    }
-                } label: {
-                    Image(systemName: "rectangle.split.2x1")
-                }
-                .help("Switch display layout")
-            }
 
             Menu("View") {
                 Button("Fit to Window") { viewOptions.fitToWindow() }
@@ -329,7 +259,7 @@ private struct VMToolbar: View {
 
             Divider().frame(height: 20)
 
-            if manager.isImporting || snapshots.isBusy {
+            if isBusy {
                 ProgressView()
                     .controlSize(.small)
             }
@@ -340,136 +270,98 @@ private struct VMToolbar: View {
 
             Spacer()
 
-            DisplayStatus(bridge: manager.display)
+            if let ip = manager.vmIPAddress, let port = manager.selectedVM?.settings.adbPort {
+                Text("ADB :\(port) (\(ip))")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            } else if !manager.displayResolutionLabel.isEmpty {
+                Text(manager.displayResolutionLabel)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
     }
 }
 
-private struct DisplayStatus: View {
-    @ObservedObject var bridge: DisplayBridge
-
-    var body: some View {
-        if bridge.width > 0 {
-            Text("\(bridge.width)x\(bridge.height)")
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
-        }
-    }
-}
-
-private struct MultiDisplayPane: View {
-    @ObservedObject var manager: VMManager
-    @ObservedObject var options: DisplayViewOptions
-    let isDropTargeted: Bool
-
-    var body: some View {
-        if manager.isRunning, manager.displays.count > 1, manager.displayLayout == .sideBySide {
-            HStack(spacing: 2) {
-                ForEach(Array(manager.displays.enumerated()), id: \.offset) { idx, bridge in
-                    ZStack(alignment: .topLeading) {
-                        SingleDisplayCanvas(
-                            bridge: bridge,
-                            input: idx == 0 ? manager.input : nil,
-                            options: options,
-                            displayIndex: idx
-                        )
-                        Text("Display \(idx + 1)")
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(.black.opacity(0.65), in: Capsule())
-                            .foregroundStyle(.white.opacity(0.85))
-                            .padding(8)
-                            .allowsHitTesting(false)
-                    }
-                }
-            }
-            .background(Color(nsColor: .separatorColor))
-        } else {
-            DisplayPane(
-                manager: manager,
-                bridge: manager.display,
-                input: manager.input,
-                options: options,
-                isDropTargeted: isDropTargeted
-            )
-        }
-    }
-}
-
-private struct SingleDisplayCanvas: View {
-    @ObservedObject var bridge: DisplayBridge
-    let input: InputController?
-    @ObservedObject var options: DisplayViewOptions
-    let displayIndex: Int
-
-    var body: some View {
-        ZStack {
-            Color.black
-            VMDisplayView(bridge: bridge, input: input, options: options)
-                .id(bridge.id)
-            if bridge.width == 0 {
-                VStack(spacing: 6) {
-                    Text("Display \(displayIndex + 1)")
-                        .font(.headline)
-                    Text(bridge.connected ? "Waiting for scanout…" : "Not connected")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .foregroundStyle(.white)
-                .allowsHitTesting(false)
-            }
-        }
-    }
-}
-
 private struct DisplayPane: View {
     @ObservedObject var manager: VMManager
-    @ObservedObject var bridge: DisplayBridge
-    let input: InputController?
     @ObservedObject var options: DisplayViewOptions
     let isDropTargeted: Bool
 
     var body: some View {
-        ZStack {
-            Color.black
-            VMDisplayView(bridge: bridge, input: input, options: options)
-                .id(bridge.id)
+        GeometryReader { geo in
+            let targetSize = displayTargetSize(in: geo.size)
+            ZStack {
+                Color.black
 
-            if bridge.width == 0 {
-                overlayContent
-            }
+                if manager.virtualMachine != nil {
+                    VZDisplayView(
+                        virtualMachine: manager.virtualMachine,
+                        hostController: manager.displayHost,
+                        options: options
+                    )
+                    .frame(width: targetSize.width, height: targetSize.height)
+                }
 
-            if isDropTargeted && !manager.isRunning && !manager.isImporting {
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [8]))
-                    .padding(16)
-                    .allowsHitTesting(false)
+                if !manager.isRunning {
+                    overlayContent
+                } else if manager.isPaused {
+                    VStack(spacing: 10) {
+                        Text("Paused")
+                            .font(.title2.weight(.semibold))
+                        Button("Resume") {
+                            manager.togglePause()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding(20)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .foregroundStyle(.white)
+                }
+
+                if isDropTargeted && !manager.isRunning && !manager.isImporting && !manager.isPreparing {
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [8]))
+                        .padding(16)
+                        .allowsHitTesting(false)
+                }
             }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
+        }
+    }
+
+    private func displayTargetSize(in container: CGSize) -> CGSize {
+        let zoom = options.zoom
+        switch options.scaleMode {
+        case .fit:
+            return CGSize(
+                width: max(1, container.width * zoom),
+                height: max(1, container.height * zoom)
+            )
+        case .actual:
+            let scale = NSScreen.main?.backingScaleFactor ?? 2.0
+            let guest = manager.guestPixelSize
+            return CGSize(
+                width: max(1, (guest.width / scale) * zoom),
+                height: max(1, (guest.height / scale) * zoom)
+            )
         }
     }
 
     @ViewBuilder
     private var overlayContent: some View {
-        if manager.isImporting {
+        if manager.isImporting || manager.isPreparing {
             VStack(spacing: 12) {
                 ProgressView()
                     .controlSize(.large)
-                Text(manager.importStatus ?? "Creating Android environment…")
+                Text(manager.importStatus ?? "Preparing Android VM…")
                     .font(.headline)
-                Text("Extracting image into Application Support/vDroid/VMs")
+                Text("Apple Virtualization.framework · APFS sparse storage")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .foregroundStyle(.white)
-            .allowsHitTesting(false)
-        } else if manager.isRunning {
-            VStack(spacing: 8) {
-                Text("vDroid")
-                    .font(.largeTitle.weight(.semibold))
-                Text(bridge.connected ? "Waiting for first frame…" : "Starting VM…")
                     .foregroundStyle(.secondary)
             }
             .foregroundStyle(.white)
@@ -501,7 +393,7 @@ private struct DisplayPane: View {
                     .buttonStyle(.bordered)
                     .controlSize(.large)
                 }
-                Text("Drop a UTM-VM-*.zip or .utm bundle here to add another environment")
+                Text("Powered by Apple Virtualization.framework · Drop a UTM-VM-*.zip or .utm here")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
@@ -528,7 +420,7 @@ private struct DisplayPane: View {
                     .buttonStyle(.bordered)
                     .controlSize(.large)
                 }
-                Text("Or drag and drop a .zip / .utm file onto this window")
+                Text("Powered by Apple Virtualization.framework · Zero external dependencies")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }

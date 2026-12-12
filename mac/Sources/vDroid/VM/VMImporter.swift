@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Virtualization
 
 struct VMSettings: Codable, Equatable, Hashable {
     var displayName: String
@@ -90,13 +91,6 @@ struct VMEntry: Identifiable, Equatable, Hashable {
     var name: String { settings.displayName }
     var memoryMB: Int { settings.memoryMB }
     var cpus: Int { settings.cpus }
-
-    /// Short, fixed-length identifier safe for Unix domain socket paths
-    /// (macOS `sockaddr_un.sun_path` is limited to 104 bytes).
-    var runtimeID: String {
-        let digest = SHA256.hash(data: Data(id.utf8))
-        return digest.prefix(6).map { String(format: "%02x", $0) }.joined()
-    }
 }
 
 enum VMImportError: LocalizedError {
@@ -117,10 +111,9 @@ enum VMImportError: LocalizedError {
 }
 
 /// Manages the local VM library at `~/Library/Application Support/vDroid/VMs/`
-/// and imports `UTM-VM-*.zip` archives into ready-to-run `.utm` bundles.
+/// and imports `UTM-VM-*.zip` archives into APFS-sparse raw `.utm` bundles ready
+/// for Apple `Virtualization.framework` (zero QEMU / `qemu-img` dependency).
 enum VMImporter {
-    static let requiredDataFiles = ["vda.qcow2", "vdb.qcow2", "efi_vars.fd"]
-
     static var libraryDirectory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("vDroid", isDirectory: true)
@@ -133,8 +126,6 @@ enum VMImporter {
             .appendingPathComponent("VMs", isDirectory: true)
     }
 
-    /// Migrates VMs from the previous `Application Support/VirtDroid/VMs` folder
-    /// into `Application Support/vDroid/VMs` on first run after the rename.
     static func migrateLegacyLibraryIfNeeded() {
         let fm = FileManager.default
         let legacy = legacyLibraryDirectory
@@ -160,7 +151,6 @@ enum VMImporter {
         return dir
     }
 
-    /// Lists all valid `.utm` bundles stored in the managed VM library.
     static func listManagedVMs(in directory: URL? = nil) -> [VMEntry] {
         if directory == nil {
             migrateLegacyLibraryIfNeeded()
@@ -168,7 +158,7 @@ enum VMImporter {
         let dir = directory ?? libraryDirectory
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: dir,
-            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+            includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
         ) else {
             return []
@@ -184,11 +174,115 @@ enum VMImporter {
         missingFiles(inUTMBundle: url).isEmpty
     }
 
+    /// Accepts either raw (`vda.raw`/`vdb.raw`) or qcow2 (`vda.qcow2`/`vdb.qcow2`) disks.
     static func missingFiles(inUTMBundle url: URL) -> [String] {
+        let fm = FileManager.default
         let dataDir = url.appendingPathComponent("Data", isDirectory: true)
-        return requiredDataFiles.filter {
-            !FileManager.default.fileExists(atPath: dataDir.appendingPathComponent($0).path)
+        var missing: [String] = []
+        for stem in ["vda", "vdb"] {
+            let hasRaw = fm.fileExists(atPath: dataDir.appendingPathComponent("\(stem).raw").path)
+            let hasQcow2 = fm.fileExists(atPath: dataDir.appendingPathComponent("\(stem).qcow2").path)
+            if !hasRaw && !hasQcow2 {
+                missing.append("\(stem).raw/\(stem).qcow2")
+            }
         }
+        return missing
+    }
+
+    static func needsDiskConversion(in bundleURL: URL) -> Bool {
+        let fm = FileManager.default
+        let dataDir = bundleURL.appendingPathComponent("Data", isDirectory: true)
+        for stem in ["vda", "vdb"] {
+            let raw = dataDir.appendingPathComponent("\(stem).raw")
+            let qcow2 = dataDir.appendingPathComponent("\(stem).qcow2")
+            if !fm.fileExists(atPath: raw.path), fm.fileExists(atPath: qcow2.path) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Converts any remaining `vda.qcow2` / `vdb.qcow2` disks in `bundleURL/Data/`
+    /// into APFS sparse `vda.raw` / `vdb.raw` using our pure-Swift converter.
+    static func ensureRawDisks(
+        in bundleURL: URL,
+        removeQcow2AfterConvert: Bool = false,
+        statusCallback: ((String) -> Void)? = nil
+    ) throws {
+        let fm = FileManager.default
+        let dataDir = bundleURL.appendingPathComponent("Data", isDirectory: true)
+        for stem in ["vda", "vdb"] {
+            let raw = dataDir.appendingPathComponent("\(stem).raw")
+            let qcow2 = dataDir.appendingPathComponent("\(stem).qcow2")
+            guard !fm.fileExists(atPath: raw.path) else { continue }
+            guard fm.fileExists(atPath: qcow2.path) else {
+                throw VMImportError.missingRequiredFiles(["\(stem).qcow2"])
+            }
+            statusCallback?("Converting \(stem).qcow2 → sparse raw…")
+            let tempRaw = dataDir.appendingPathComponent(".\(stem).raw.tmp")
+            try? fm.removeItem(at: tempRaw)
+            do {
+                try Qcow2Converter.convertToSparseRaw(source: qcow2, destination: tempRaw) { fraction in
+                    let pct = Int((fraction * 100).rounded())
+                    statusCallback?("Converting \(stem).qcow2 (\(pct)%)…")
+                }
+                try fm.moveItem(at: tempRaw, to: raw)
+                if removeQcow2AfterConvert {
+                    try? fm.removeItem(at: qcow2)
+                }
+            } catch {
+                try? fm.removeItem(at: tempRaw)
+                throw error
+            }
+        }
+        if removeQcow2AfterConvert {
+            try? fm.removeItem(at: dataDir.appendingPathComponent("efi_vars.fd"))
+        }
+    }
+
+    @discardableResult
+    static func applyDisplayConfigIfNeeded(
+        in bundleURL: URL,
+        resolution: String,
+        lcdDensity: Int
+    ) -> Bool {
+        let vdaRaw = bundleURL.appendingPathComponent("Data/vda.raw")
+        guard FileManager.default.fileExists(atPath: vdaRaw.path) else { return false }
+        return Qcow2Converter.applyDisplayConfigInRawDisk(
+            vdaRaw,
+            resolution: resolution,
+            lcdDensity: lcdDensity
+        )
+    }
+
+    @discardableResult
+    static func applyAppleInputPatchIfNeeded(in bundleURL: URL) -> Bool {
+        let vdaRaw = bundleURL.appendingPathComponent("Data/vda.raw")
+        guard FileManager.default.fileExists(atPath: vdaRaw.path) else { return false }
+        return Qcow2Converter.patchAppleVirtualInputInRawDisk(vdaRaw)
+    }
+
+    static func loadOrCreateMachineIdentifier(in bundleURL: URL) throws -> VZGenericMachineIdentifier {
+        let url = bundleURL.appendingPathComponent("Data/machine_id.bin")
+        if let data = try? Data(contentsOf: url),
+           let existing = VZGenericMachineIdentifier(dataRepresentation: data) {
+            return existing
+        }
+        let fresh = VZGenericMachineIdentifier()
+        try fresh.dataRepresentation.write(to: url, options: .atomic)
+        return fresh
+    }
+
+    static func loadOrCreateMACAddress(in bundleURL: URL) -> VZMACAddress {
+        let url = bundleURL.appendingPathComponent("Data/mac_address.txt")
+        if let saved = try? String(contentsOf: url, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsed = VZMACAddress(string: saved) {
+            return parsed
+        }
+        let fresh = VZMACAddress.randomLocallyAdministered()
+        try? fresh.string.write(to: url, atomically: true, encoding: .utf8)
+        return fresh
     }
 
     static func makeEntry(for url: URL, isManaged: Bool? = nil) -> VMEntry {
@@ -196,11 +290,7 @@ enum VMImporter {
         let managed = isManaged ?? standardized.path.hasPrefix(libraryDirectory.standardizedFileURL.path + "/")
         let folderName = standardized.deletingPathExtension().lastPathComponent
         let settings = loadSettings(in: standardized, fallbackName: folderName)
-        return VMEntry(
-            url: standardized,
-            isManaged: managed,
-            settings: settings
-        )
+        return VMEntry(url: standardized, isManaged: managed, settings: settings)
     }
 
     static func defaultNameForArchive(_ zipURL: URL) -> String {
@@ -234,13 +324,13 @@ enum VMImporter {
         try data.write(to: settingsURL, options: .atomic)
     }
 
-    /// Extracts a `UTM-VM-*.zip` archive into `~/Library/Application Support/vDroid/VMs/<name>.utm`,
-    /// persists `settings` into `vdroid.json`, and patches `vendor_boot` display parameters.
-    /// Runs synchronously; call from a background task.
+    /// Extracts a `UTM-VM-*.zip`, converts `.qcow2` disks to APFS sparse `.raw`,
+    /// patches `vendor_boot` for `virtio-gpu` + `console=hvc0`, and persists `vdroid.json`.
     static func importZip(
         at zipURL: URL,
         settings: VMSettings? = nil,
-        into targetLibrary: URL? = nil
+        into targetLibrary: URL? = nil,
+        statusCallback: ((String) -> Void)? = nil
     ) throws -> VMEntry {
         guard zipURL.pathExtension.lowercased() == "zip" else {
             throw VMImportError.unsupportedFile(zipURL.lastPathComponent)
@@ -259,6 +349,7 @@ enum VMImporter {
             try? FileManager.default.removeItem(at: staging)
         }
 
+        statusCallback?("Extracting \(zipURL.lastPathComponent)…")
         try extractZip(zipURL, to: staging)
 
         let extractedBundle = try locateOrAssembleBundle(in: staging, zipURL: zipURL)
@@ -266,6 +357,8 @@ enum VMImporter {
         guard missing.isEmpty else {
             throw VMImportError.missingRequiredFiles(missing)
         }
+
+        try ensureRawDisks(in: extractedBundle, removeQcow2AfterConvert: true, statusCallback: statusCallback)
 
         let preferredName = settings?.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let baseName = sanitizedVMName(
@@ -281,11 +374,13 @@ enum VMImporter {
             finalSettings.displayName = finalFolderName
         }
         try saveSettings(finalSettings, in: destination)
+        statusCallback?("Configuring Android display & input…")
         _ = applyDisplayConfigIfNeeded(
             in: destination,
             resolution: finalSettings.resolution,
             lcdDensity: finalSettings.lcdDensity
         )
+        _ = applyAppleInputPatchIfNeeded(in: destination)
         return makeEntry(for: destination, isManaged: true)
     }
 
@@ -316,7 +411,6 @@ enum VMImporter {
     private static func locateOrAssembleBundle(in staging: URL, zipURL: URL) throws -> URL {
         let fm = FileManager.default
 
-        // 1. Look for an extracted `.utm` directory (skipping `__MACOSX`).
         if let enumerator = fm.enumerator(
             at: staging,
             includingPropertiesForKeys: [.isDirectoryKey],
@@ -341,7 +435,6 @@ enum VMImporter {
             }
         }
 
-        // 2. Fallback: archive has `Data/` at the root or inside a plain folder without `.utm`.
         if let enumerator = fm.enumerator(
             at: staging,
             includingPropertiesForKeys: [.isDirectoryKey],
@@ -371,7 +464,7 @@ enum VMImporter {
             }
         }
 
-        throw VMImportError.missingRequiredFiles(requiredDataFiles)
+        throw VMImportError.missingRequiredFiles(["vda.raw/vda.qcow2", "vdb.raw/vdb.qcow2"])
     }
 
     private static func defaultName(for zipURL: URL, bundle: URL) -> String {
@@ -409,143 +502,6 @@ enum VMImporter {
         }
     }
 
-    /// Ensures `vendor_boot` is configured for vDroid's `virtio-gpu-pci` display:
-    /// - Strips headless VKMS parameters (`androidboot.gpu=vkms`, `virtio_gpu.modeset=0`)
-    ///   shipped in some `UTM-VM-*.zip` archives.
-    /// - Applies the chosen `virtio_gpu.force_resolution` and `androidboot.lcd_density`
-    ///   when specified.
-    ///
-    /// Writes in-place only when the `vendor_boot` cluster is exclusively owned
-    /// (`QCOW_OFLAG_COPIED`) and uncompressed.
-    @discardableResult
-    static func applyDisplayConfigIfNeeded(
-        in bundleURL: URL,
-        resolution: String,
-        lcdDensity: Int
-    ) -> Bool {
-        let vda = bundleURL.appendingPathComponent("Data/vda.qcow2")
-        guard let handle = try? FileHandle(forUpdating: vda) else { return false }
-        defer { try? handle.close() }
-
-        guard let qcow2 = Qcow2Reader(handle: handle) else { return false }
-        guard let gpt = qcow2.read(virtualOffset: 512, count: 512),
-              gpt.count >= 92,
-              gpt.prefix(8) == Data("EFI PART".utf8) else {
-            return false
-        }
-
-        let entriesLBA = gpt.readUInt64LE(at: 72)
-        let numEntries = min(Int(gpt.readUInt32LE(at: 80)), 128)
-        let entrySize = Int(gpt.readUInt32LE(at: 84))
-        guard entrySize >= 128, entrySize <= 1024, numEntries > 0 else { return false }
-
-        guard let table = qcow2.read(virtualOffset: entriesLBA * 512, count: numEntries * entrySize) else {
-            return false
-        }
-
-        let targetNames: Set<String> = ["vendor_boot", "vendor_boot_a", "vendor_boot_b"]
-        var patchedAny = false
-
-        for index in 0..<numEntries {
-            let base = index * entrySize
-            guard base + 128 <= table.count else { break }
-            let firstLBA = table.readUInt64LE(at: base + 32)
-            let lastLBA = table.readUInt64LE(at: base + 40)
-            guard firstLBA > 0, lastLBA >= firstLBA else { continue }
-
-            let name = decodeUTF16LE(table.subdata(in: (base + 56)..<(base + 128)))
-            guard targetNames.contains(name) else { continue }
-
-            let vbVirtualOffset = firstLBA * 512
-            guard let hostOffset = qcow2.writableHostOffset(forVirtualOffset: vbVirtualOffset, length: 2076) else {
-                continue
-            }
-
-            try? handle.seek(toOffset: hostOffset)
-            guard let header = try? handle.read(upToCount: 2076),
-                  header.count == 2076,
-                  header.prefix(8) == Data("VNDRBOOT".utf8) else {
-                continue
-            }
-
-            let headerVersion = header.readUInt32LE(at: 8)
-            guard headerVersion == 3 || headerVersion == 4 else { continue }
-
-            let cmdlineField = header.subdata(in: 28..<2076)
-            let rawLength = cmdlineField.firstIndex(of: 0) ?? cmdlineField.count
-            guard let original = String(data: cmdlineField.prefix(rawLength), encoding: .utf8) else {
-                continue
-            }
-
-            guard let patched = patchVendorBootCmdline(
-                original,
-                resolution: resolution,
-                lcdDensity: lcdDensity
-            ) else { continue }
-            var replacement = Data(patched.utf8)
-            guard replacement.count < 2048 else { continue }
-            replacement.append(Data(repeating: 0, count: 2048 - replacement.count))
-
-            do {
-                try handle.seek(toOffset: hostOffset + 28)
-                try handle.write(contentsOf: replacement)
-                try handle.synchronize()
-                patchedAny = true
-            } catch {
-                continue
-            }
-        }
-
-        return patchedAny
-    }
-
-    static func patchVendorBootCmdline(
-        _ cmdline: String,
-        resolution: String,
-        lcdDensity: Int
-    ) -> String? {
-        let tokens = cmdline.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-        let headlessTokens: Set<String> = ["virtio_gpu.modeset=0", "androidboot.gpu=vkms"]
-        let hadHeadless = tokens.contains(where: { headlessTokens.contains($0) })
-
-        let trimmedRes = resolution.trimmingCharacters(in: .whitespacesAndNewlines)
-        var filtered = tokens.filter { token in
-            if headlessTokens.contains(token) { return false }
-            if !trimmedRes.isEmpty, token.hasPrefix("virtio_gpu.force_resolution=") { return false }
-            if lcdDensity > 0, token.hasPrefix("androidboot.lcd_density=") { return false }
-            return true
-        }
-
-        let insertIndex = filtered.firstIndex(of: "arm64.nobti") ?? filtered.endIndex
-        var additions: [String] = []
-        if hadHeadless, !filtered.contains(where: { $0.hasPrefix("androidboot.graphics=") }) {
-            additions.append("androidboot.graphics=swiftshader")
-        }
-        if !trimmedRes.isEmpty {
-            additions.append("virtio_gpu.force_resolution=\(trimmedRes)")
-        }
-        if lcdDensity > 0 {
-            additions.append("androidboot.lcd_density=\(lcdDensity)")
-        }
-        filtered.insert(contentsOf: additions, at: insertIndex)
-
-        let updated = filtered.joined(separator: " ")
-        return updated == cmdline ? nil : updated
-    }
-
-    private static func decodeUTF16LE(_ data: Data) -> String {
-        var units: [UInt16] = []
-        units.reserveCapacity(data.count / 2)
-        var i = data.startIndex
-        while i + 1 < data.endIndex {
-            let unit = UInt16(data[i]) | (UInt16(data[i + 1]) << 8)
-            if unit == 0 { break }
-            units.append(unit)
-            i += 2
-        }
-        return String(decoding: units, as: UTF16.self)
-    }
-
     private static func readConfigPlist(in bundleURL: URL) -> (memoryMB: Int?, cpus: Int?) {
         let plistURL = bundleURL.appendingPathComponent("config.plist")
         guard let data = try? Data(contentsOf: plistURL),
@@ -556,121 +512,5 @@ enum VMImporter {
         let memory = (system["MemorySize"] as? NSNumber)?.intValue
         let cpus = (system["CPUCount"] as? NSNumber)?.intValue
         return (memory, cpus)
-    }
-}
-
-private struct Qcow2Reader {
-    let handle: FileHandle
-    let clusterSize: UInt64
-    let l1Size: UInt64
-    let l1TableOffset: UInt64
-
-    private static let magic: UInt32 = 0x5146_49FB
-    private static let offsetMask: UInt64 = 0x00FF_FFFF_FFFF_FE00
-    private static let copiedFlag: UInt64 = 1 << 63
-    private static let compressedFlag: UInt64 = 1 << 62
-
-    init?(handle: FileHandle) {
-        try? handle.seek(toOffset: 0)
-        guard let header = try? handle.read(upToCount: 104), header.count >= 72 else {
-            return nil
-        }
-        guard header.readUInt32BE(at: 0) == Self.magic else { return nil }
-        let version = header.readUInt32BE(at: 4)
-        guard version == 2 || version == 3 else { return nil }
-        if version == 3, header.count >= 80 {
-            let incompatibleFeatures = header.readUInt64BE(at: 72)
-            // Bit 4 = extended L2 entries (128-bit); skip patching if enabled.
-            if (incompatibleFeatures & (1 << 4)) != 0 {
-                return nil
-            }
-        }
-        let clusterBits = header.readUInt32BE(at: 20)
-        guard clusterBits >= 12, clusterBits <= 21 else { return nil }
-
-        self.handle = handle
-        self.clusterSize = 1 << UInt64(clusterBits)
-        self.l1Size = UInt64(header.readUInt32BE(at: 36))
-        self.l1TableOffset = header.readUInt64BE(at: 40)
-    }
-
-    func l2Entry(forVirtualOffset virtualOffset: UInt64) -> UInt64? {
-        let l2Entries = clusterSize / 8
-        let clusterIndex = virtualOffset / clusterSize
-        let l1Index = clusterIndex / l2Entries
-        let l2Index = clusterIndex % l2Entries
-        guard l1Index < l1Size else { return nil }
-
-        try? handle.seek(toOffset: l1TableOffset + l1Index * 8)
-        guard let l1Data = try? handle.read(upToCount: 8), l1Data.count == 8 else { return nil }
-        let l2TableOffset = l1Data.readUInt64BE(at: 0) & Self.offsetMask
-        guard l2TableOffset > 0 else { return nil }
-
-        try? handle.seek(toOffset: l2TableOffset + l2Index * 8)
-        guard let l2Data = try? handle.read(upToCount: 8), l2Data.count == 8 else { return nil }
-        return l2Data.readUInt64BE(at: 0)
-    }
-
-    func read(virtualOffset: UInt64, count: Int) -> Data? {
-        var result = Data()
-        result.reserveCapacity(count)
-        while result.count < count {
-            let pos = virtualOffset + UInt64(result.count)
-            let offsetInCluster = pos % clusterSize
-            let chunk = min(count - result.count, Int(clusterSize - offsetInCluster))
-            guard let l2 = l2Entry(forVirtualOffset: pos),
-                  (l2 & Self.compressedFlag) == 0 else {
-                return nil
-            }
-            let dataOffset = l2 & Self.offsetMask
-            if dataOffset == 0 {
-                result.append(Data(repeating: 0, count: chunk))
-            } else {
-                try? handle.seek(toOffset: dataOffset + offsetInCluster)
-                guard let bytes = try? handle.read(upToCount: chunk), bytes.count == chunk else {
-                    return nil
-                }
-                result.append(bytes)
-            }
-        }
-        return result
-    }
-
-    /// Returns the host file offset if `[virtualOffset, virtualOffset + length)` lies
-    /// within a single allocated, uncompressed, exclusively-owned (`QCOW_OFLAG_COPIED`) cluster.
-    func writableHostOffset(forVirtualOffset virtualOffset: UInt64, length: UInt64) -> UInt64? {
-        let offsetInCluster = virtualOffset % clusterSize
-        guard offsetInCluster + length <= clusterSize else { return nil }
-        guard let l2 = l2Entry(forVirtualOffset: virtualOffset) else { return nil }
-        guard (l2 & Self.copiedFlag) != 0, (l2 & Self.compressedFlag) == 0 else { return nil }
-        let dataOffset = l2 & Self.offsetMask
-        guard dataOffset > 0 else { return nil }
-        return dataOffset + offsetInCluster
-    }
-}
-
-private extension Data {
-    func readUInt32BE(at offset: Int) -> UInt32 {
-        let i = startIndex + offset
-        return (UInt32(self[i]) << 24)
-            | (UInt32(self[i + 1]) << 16)
-            | (UInt32(self[i + 2]) << 8)
-            | UInt32(self[i + 3])
-    }
-
-    func readUInt64BE(at offset: Int) -> UInt64 {
-        (UInt64(readUInt32BE(at: offset)) << 32) | UInt64(readUInt32BE(at: offset + 4))
-    }
-
-    func readUInt32LE(at offset: Int) -> UInt32 {
-        let i = startIndex + offset
-        return UInt32(self[i])
-            | (UInt32(self[i + 1]) << 8)
-            | (UInt32(self[i + 2]) << 16)
-            | (UInt32(self[i + 3]) << 24)
-    }
-
-    func readUInt64LE(at offset: Int) -> UInt64 {
-        UInt64(readUInt32LE(at: offset)) | (UInt64(readUInt32LE(at: offset + 4)) << 32)
     }
 }

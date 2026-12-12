@@ -124,6 +124,17 @@
   - 已实机验证：自包含 `vDroid.app` 直接调用内置 `dbus-daemon`、`qemu-system-aarch64`（HVF）与 `edk2`，`display 1`、`audio`、`clipboard` 全部正常注册
 - 待办：接入正式 Apple Developer ID 证书公证与自动更新（Sparkle）
 
+### Phase 5 架构升级：迁移至 Apple `Virtualization.framework`（v0.2.0，2026-12-13）
+
+经 Spike 实测确认 EvolutionX 16 内核原生编入 `virtio_gpu`、`virtio_snd`、`virtiofs`、`virtio_balloon`、`virtio_console`、`vmw_vsock`，且 Apple `VZEFIBootLoader` 可直接引导启动到 `sys.boot_completed=1`，现已完成全栈迁移，**彻底脱离 QEMU、`dbus-daemon`、GLib 与任何 Homebrew 依赖**：
+
+- **纯 Swift 零外部依赖**：移除 `CDBusDisplay`（C/GDBus）、`QmpClient`、`AudioBridge`、`ClipboardBridge`、`MetalRenderer`、`InputController` 等，仅链接 Apple 系统框架；`vDroid.app` 从 **128 MB** 降至 **3.0 MB**，`vDroid-0.2.0.dmg` 仅 **2.1 MB**
+- **纯 Swift qcow2 → APFS 稀疏 raw 转换器**（`VM/Qcow2Converter.swift`）：无需 `qemu-img`，支持 qcow2 v2/v3 未压缩/zlib 压缩/零簇稀疏转换，并自动修补 `vendor_boot`（移除无头 `vkms`/`modeset=0`、写入分辨率/DPI、追加 `console=hvc0`）
+- **原生虚拟化与显示**（`VM/VMManager.swift`、`Display/VZDisplayView.swift`）：`VZVirtualMachine` + `VZVirtualMachineView` 原生渲染，支持 Start / Pause / Resume / Stop / Reset、1–4 屏扫描输出、`VZVirtioSoundDevice`（CoreAudio）、`VZVirtioFileSystemDevice`（`virtiofs`）、内存气球回收（`virtio_balloon`）
+- **本地 ADB 转发**（`VM/AdbPortForwarder.swift`）：按稳定 MAC 自动从 `/var/db/dhcpd_leases` 发现 VM 的 `192.168.64.x` IP，并用 `Network.framework` 自动转发 `127.0.0.1:<adbPort> → <vmIP>:5555`
+- **APFS 瞬时快照**（`VM/SnapshotManager.swift`）：采用 `clonefile()` 零拷贝克隆磁盘 + macOS 14 `saveMachineStateTo` / `restoreMachineStateFrom` 支持离线与实时内存快照（停止态也可直接恢复 Live 快照）
+- **单窗口与签名**：`Window("vDroid", id: "main")` 防重复窗口，`scripts/vdroid.entitlements` 仅需 `com.apple.security.virtualization`
+
 镜像配置要点：
 
 - Backend=QEMU，UEFI，2 vCPU / 2048MB
@@ -253,7 +264,7 @@ macos-app/
 | 1 MVP | Swift App 骨架、QMP、启动/停止/状态、D-Bus 显示、键盘鼠标、Metal 渲染 | 单窗口可显示 Android 并流畅操作 | 完成 |
 | 2 体验 | 全屏、缩放、串口、日志分栏 | 流畅度达标、可调试 | 完成 |
 | 3 完善 | 音频、剪贴板、快照、共享目录、多显示器 | 功能完整 | 完成 |
-| 4 发布 | 正式签名、公证、DMG、自动更新 | 可分发安装 | 进行中（自包含打包/HVF 签名/DMG/公证脚本已完成，待接正式证书公证） |
+| 4 发布 | 正式签名、公证、DMG、自动更新 | 可分发安装 | 进行中（已升级纯 Swift Virtualization.framework 3MB 包体/DMG/公证脚本，待接正式证书公证） |
 
 ## 8. 风险与应对
 
@@ -288,3 +299,9 @@ macos-app/
 1. 最低 macOS 版本 / 是否仅 Apple Silicon？
 2. 首发是否必须含音频、剪贴板、快照？
 3. 分发方式：官网 DMG / 内部 / App Store？
+
+## 12. 架构演进（v0.2.0：Apple Virtualization.framework）
+
+- 已全面脱离 QEMU / `dbus-daemon` / GLib / Homebrew 依赖，迁移为纯 Swift + `Virtualization.framework`（包体由 128 MB 降至 3.0 MB，DMG 2.2 MB）。
+- 内置纯 Swift `qcow2` → APFS 稀疏 `.raw` 转换器、`vendor_boot` 显示/串口参数修补、以及 `super` 分区原位等长修补（将 `vendor.tablet2multitouch.device_names`、`ro.minui.blacklist_input_devices` 与 `excluded-input-devices.xml` 从 QEMU Tablet 切换为 `Apple Inc. Virtual USB Digitizer`，并缓存偏移实现后续启动毫秒级校验）。
+- `VZDisplayView` 修复了键盘自动获取 First Responder、`capturesSystemKeys = false` 保留 macOS 快捷键、触控板双指滑动/鼠标滚轮转换为 Android 原生触摸拖拽（含边缘自动续滑与惯性 fling），并移除 `.scaleEffect` 避免缩放时鼠标点击坐标偏移。

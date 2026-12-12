@@ -1,6 +1,8 @@
+import Darwin
 import Foundation
+import Virtualization
 
-struct VMSnapshot: Identifiable, Equatable, Sendable {
+struct VMSnapshot: Identifiable, Equatable, Sendable, Codable {
     let rawID: String
     let name: String
     let vmStateSize: Int64
@@ -9,66 +11,34 @@ struct VMSnapshot: Identifiable, Equatable, Sendable {
 
     var id: String { "\(rawID)-\(name)" }
     var hasVMState: Bool { vmStateSize > 0 }
-
-    static func parse(from list: [[String: Any]]) -> [VMSnapshot] {
-        let items: [VMSnapshot] = list.compactMap { entry in
-            guard let name = entry["name"] as? String, !name.isEmpty else { return nil }
-            let rawID = (entry["id"] as? String)
-                ?? (entry["id"] as? NSNumber)?.stringValue
-                ?? name
-            let vmStateSize = (entry["vm-state-size"] as? NSNumber)?.int64Value ?? 0
-            let dateSec = (entry["date-sec"] as? NSNumber)?.doubleValue ?? 0
-            let dateNsec = (entry["date-nsec"] as? NSNumber)?.doubleValue ?? 0
-            let clockSec = (entry["vm-clock-sec"] as? NSNumber)?.doubleValue ?? 0
-            let clockNsec = (entry["vm-clock-nsec"] as? NSNumber)?.doubleValue ?? 0
-            return VMSnapshot(
-                rawID: rawID,
-                name: name,
-                vmStateSize: vmStateSize,
-                date: Date(timeIntervalSince1970: dateSec + dateNsec / 1_000_000_000.0),
-                vmClockSeconds: clockSec + clockNsec / 1_000_000_000.0
-            )
-        }
-        return items.sorted { lhs, rhs in
-            if lhs.date != rhs.date {
-                return lhs.date > rhs.date
-            }
-            return (Int(lhs.rawID) ?? 0) > (Int(rhs.rawID) ?? 0)
-        }
-    }
 }
 
 enum SnapshotError: LocalizedError {
     case noImage
     case invalidName(String)
     case duplicateName(String)
-    case requiresRunningVM
     case requiresStoppedVM
-    case qemuImgFailed(String)
+    case snapshotCorrupt(String)
 
     var errorDescription: String? {
         switch self {
         case .noImage:
-            return "Select a .utm image first."
+            return "Select an Android VM first."
         case .invalidName(let reason):
             return reason
         case .duplicateName(let name):
             return "Snapshot '\(name)' already exists."
-        case .requiresRunningVM:
-            return "Start the VM to restore a live snapshot (RAM + disk)."
         case .requiresStoppedVM:
             return "Stop the VM to restore a disk-only snapshot."
-        case .qemuImgFailed(let message):
+        case .snapshotCorrupt(let message):
             return message
         }
     }
 }
 
-/// Manages internal qcow2 snapshots:
-/// - While the VM is running, uses QMP `snapshot-save` / `snapshot-load` /
-///   `snapshot-delete` and `query-named-block-nodes`.
-/// - While the VM is stopped, uses `qemu-img info --output=json` and
-///   `qemu-img snapshot` across all qcow2 drives in the `.utm` bundle.
+/// Manages instant copy-on-write VM snapshots stored under `<vm>.utm/Snapshots/<name>/`
+/// using APFS `clonefile()` for disks and macOS 14 `VZVirtualMachine.saveMachineStateTo`
+/// / `restoreMachineStateFrom` for live RAM + CPU state.
 @MainActor
 final class SnapshotManager: ObservableObject {
     @Published private(set) var snapshots: [VMSnapshot] = []
@@ -77,19 +47,20 @@ final class SnapshotManager: ObservableObject {
     @Published private(set) var lastError: String?
 
     var onLog: ((String) -> Void)?
+    /// Called by `SnapshotManager` when restoring a live snapshot (`state.vzvmsave`).
+    var onRestoreLiveSnapshot: ((URL) async throws -> Void)?
 
     private var imageURL: URL?
-    private var qmp: QmpClient?
-    private var snapshotDevices: [String] = []
-    private var vmstateNode = "vda-node"
+    private weak var vm: VZVirtualMachine?
     private var configGeneration: UInt64 = 0
 
-    func configure(imageURL: URL?, qmp: QmpClient?,
-                   snapshotDevices: [String], vmstateNode: String = "vda-node") {
+    nonisolated static let diskFiles = ["vda.raw", "vdb.raw", "efi_vars_vz.bin", "machine_id.bin"]
+    nonisolated static let stateFileName = "state.vzvmsave"
+    private nonisolated static let metadataFileName = "snapshot.json"
+
+    func configure(imageURL: URL?, vm: VZVirtualMachine?) {
         self.imageURL = imageURL
-        self.qmp = qmp
-        self.snapshotDevices = snapshotDevices
-        self.vmstateNode = vmstateNode
+        self.vm = vm
         self.configGeneration &+= 1
         self.lastError = nil
         if imageURL == nil {
@@ -99,22 +70,17 @@ final class SnapshotManager: ObservableObject {
 
     func refresh() {
         guard !isBusy else { return }
+        guard let currentImage = imageURL else {
+            snapshots = []
+            return
+        }
         let generation = configGeneration
-        let currentImage = imageURL
-        let currentQmp = qmp
-        let currentNode = vmstateNode
-
         Task {
-            do {
-                let loaded = try await Task.detached(priority: .userInitiated) {
-                    try Self.fetchSnapshots(imageURL: currentImage, qmp: currentQmp, vmstateNode: currentNode)
-                }.value
-                guard generation == self.configGeneration else { return }
-                self.snapshots = loaded
-            } catch {
-                guard generation == self.configGeneration else { return }
-                self.lastError = error.localizedDescription
-            }
+            let loaded = await Task.detached(priority: .userInitiated) {
+                Self.loadSnapshots(in: currentImage)
+            }.value
+            guard generation == self.configGeneration else { return }
+            self.snapshots = loaded
         }
     }
 
@@ -129,36 +95,57 @@ final class SnapshotManager: ObservableObject {
                 throw SnapshotError.noImage
             }
 
-            let currentQmp = qmp
-            let devices = snapshotDevices
-            let node = vmstateNode
-            let isLive = currentQmp != nil
+            let activeVM = vm
+            let isLive = activeVM != nil && (activeVM?.state == .running || activeVM?.state == .paused)
             let generation = configGeneration
 
             beginOperation("Saving '\(name)'…")
             Task {
+                let snapDir = Self.snapshotDirectory(for: name, in: currentImage)
+                var wasRunning = false
                 do {
-                    let updated = try await Task.detached(priority: .userInitiated) {
-                        if let currentQmp {
-                            let jobId = "vd-save-\(UUID().uuidString.prefix(8))"
-                            try currentQmp.snapshotSave(
-                                jobId: jobId,
-                                tag: name,
-                                vmstateNode: node,
-                                devices: devices
-                            )
-                        } else {
-                            try Self.createOfflineSnapshot(name: name, imageURL: currentImage)
+                    try FileManager.default.createDirectory(at: snapDir, withIntermediateDirectories: true)
+
+                    var vmStateSize: Int64 = 0
+                    if let activeVM, isLive {
+                        wasRunning = activeVM.state == .running
+                        if wasRunning {
+                            try await activeVM.pause()
                         }
-                        return try Self.fetchSnapshots(imageURL: currentImage, qmp: currentQmp, vmstateNode: node)
+                        let stateURL = snapDir.appendingPathComponent(Self.stateFileName)
+                        try await activeVM.saveMachineStateTo(url: stateURL)
+                        let attrs = try? FileManager.default.attributesOfItem(atPath: stateURL.path)
+                        vmStateSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 1
+                    }
+
+                    try await Task.detached(priority: .userInitiated) {
+                        try Self.cloneDisks(from: currentImage.appendingPathComponent("Data"), to: snapDir)
+                        let meta = VMSnapshot(
+                            rawID: UUID().uuidString.prefix(8).lowercased(),
+                            name: name,
+                            vmStateSize: vmStateSize,
+                            date: Date(),
+                            vmClockSeconds: 0
+                        )
+                        let data = try JSONEncoder().encode(meta)
+                        try data.write(to: snapDir.appendingPathComponent(Self.metadataFileName), options: .atomic)
                     }.value
+
+                    if let activeVM, wasRunning {
+                        try await activeVM.resume()
+                    }
+
                     guard generation == self.configGeneration else {
                         self.endOperation()
                         return
                     }
-                    self.snapshots = updated
+                    self.snapshots = Self.loadSnapshots(in: currentImage)
                     self.onLog?("snapshot saved: \(name) (\(isLive ? "live" : "disk"))")
                 } catch {
+                    try? FileManager.default.removeItem(at: snapDir)
+                    if let activeVM, wasRunning, activeVM.state == .paused {
+                        try? await activeVM.resume()
+                    }
                     self.lastError = error.localizedDescription
                     self.onLog?("snapshot save failed (\(name)): \(error.localizedDescription)")
                 }
@@ -176,47 +163,26 @@ final class SnapshotManager: ObservableObject {
             return
         }
 
-        let currentQmp = qmp
-        if currentQmp != nil, !snapshot.hasVMState {
+        let snapDir = Self.snapshotDirectory(for: snapshot.name, in: currentImage)
+        if !snapshot.hasVMState, vm != nil {
             lastError = SnapshotError.requiresStoppedVM.localizedDescription
             return
         }
-        if currentQmp == nil, snapshot.hasVMState {
-            lastError = SnapshotError.requiresRunningVM.localizedDescription
-            return
-        }
-
-        let devices = snapshotDevices
-        let node = vmstateNode
-        let generation = configGeneration
 
         beginOperation("Restoring '\(snapshot.name)'…")
         Task {
             do {
-                let updated = try await Task.detached(priority: .userInitiated) {
-                    if let currentQmp {
-                        let targetDevices = Self.liveDevicesContaining(
-                            tag: snapshot.name,
-                            among: devices,
-                            qmp: currentQmp
-                        )
-                        let jobId = "vd-load-\(UUID().uuidString.prefix(8))"
-                        try currentQmp.snapshotLoad(
-                            jobId: jobId,
-                            tag: snapshot.name,
-                            vmstateNode: node,
-                            devices: targetDevices
-                        )
-                    } else {
-                        try Self.applyOfflineSnapshot(name: snapshot.name, imageURL: currentImage)
+                if snapshot.hasVMState {
+                    guard let onRestoreLiveSnapshot else {
+                        throw SnapshotError.snapshotCorrupt("Live restore handler not configured.")
                     }
-                    return try Self.fetchSnapshots(imageURL: currentImage, qmp: currentQmp, vmstateNode: node)
-                }.value
-                guard generation == self.configGeneration else {
-                    self.endOperation()
-                    return
+                    try await onRestoreLiveSnapshot(snapDir)
+                } else {
+                    try await Task.detached(priority: .userInitiated) {
+                        try Self.cloneDisks(from: snapDir, to: currentImage.appendingPathComponent("Data"))
+                    }.value
                 }
-                self.snapshots = updated
+                self.snapshots = Self.loadSnapshots(in: currentImage)
                 self.onLog?("snapshot restored: \(snapshot.name)")
             } catch {
                 self.lastError = error.localizedDescription
@@ -233,37 +199,16 @@ final class SnapshotManager: ObservableObject {
             return
         }
 
-        let currentQmp = qmp
-        let devices = snapshotDevices
-        let node = vmstateNode
-        let generation = configGeneration
-
+        let snapDir = Self.snapshotDirectory(for: snapshot.name, in: currentImage)
         beginOperation("Deleting '\(snapshot.name)'…")
         Task {
             do {
-                let updated = try await Task.detached(priority: .userInitiated) {
-                    if let currentQmp {
-                        let targetDevices = Self.liveDevicesContaining(
-                            tag: snapshot.name,
-                            among: devices,
-                            qmp: currentQmp
-                        )
-                        let jobId = "vd-del-\(UUID().uuidString.prefix(8))"
-                        try currentQmp.snapshotDelete(
-                            jobId: jobId,
-                            tag: snapshot.name,
-                            devices: targetDevices
-                        )
-                    } else {
-                        try Self.deleteOfflineSnapshot(name: snapshot.name, imageURL: currentImage)
+                try await Task.detached(priority: .userInitiated) {
+                    if FileManager.default.fileExists(atPath: snapDir.path) {
+                        try FileManager.default.removeItem(at: snapDir)
                     }
-                    return try Self.fetchSnapshots(imageURL: currentImage, qmp: currentQmp, vmstateNode: node)
                 }.value
-                guard generation == self.configGeneration else {
-                    self.endOperation()
-                    return
-                }
-                self.snapshots = updated
+                self.snapshots = Self.loadSnapshots(in: currentImage)
                 self.onLog?("snapshot deleted: \(snapshot.name)")
             } catch {
                 self.lastError = error.localizedDescription
@@ -277,13 +222,59 @@ final class SnapshotManager: ObservableObject {
         lastError = nil
     }
 
-    // MARK: Helpers
+    // MARK: APFS copy-on-write helpers
 
-    nonisolated static func isQcow2File(_ url: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
-        defer { try? handle.close() }
-        guard let magic = try? handle.read(upToCount: 4), magic.count == 4 else { return false }
-        return magic[0] == 0x51 && magic[1] == 0x46 && magic[2] == 0x49 && magic[3] == 0xFB
+    nonisolated static func cloneDisks(from sourceDir: URL, to destDir: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+        for file in diskFiles {
+            let src = sourceDir.appendingPathComponent(file)
+            guard fm.fileExists(atPath: src.path) else { continue }
+            let dst = destDir.appendingPathComponent(file)
+            if fm.fileExists(atPath: dst.path) {
+                try fm.removeItem(at: dst)
+            }
+            // Instant zero-copy clone on APFS; falls back to standard copy on other filesystems.
+            let rc = src.path.withCString { s in
+                dst.path.withCString { d in
+                    clonefile(s, d, 0)
+                }
+            }
+            if rc != 0 {
+                try fm.copyItem(at: src, to: dst)
+            }
+        }
+    }
+
+    private nonisolated static func snapshotsRoot(in imageURL: URL) -> URL {
+        imageURL.appendingPathComponent("Snapshots", isDirectory: true)
+    }
+
+    private nonisolated static func snapshotDirectory(for name: String, in imageURL: URL) -> URL {
+        let safe = name.replacingOccurrences(of: "/", with: "-")
+        return snapshotsRoot(in: imageURL).appendingPathComponent(safe, isDirectory: true)
+    }
+
+    private nonisolated static func loadSnapshots(in imageURL: URL) -> [VMSnapshot] {
+        let root = snapshotsRoot(in: imageURL)
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        var items: [VMSnapshot] = []
+        for dir in entries {
+            let metaURL = dir.appendingPathComponent(metadataFileName)
+            guard let data = try? Data(contentsOf: metaURL),
+                  let snap = try? JSONDecoder().decode(VMSnapshot.self, from: data) else {
+                continue
+            }
+            items.append(snap)
+        }
+        return items.sorted { $0.date > $1.date }
     }
 
     private func beginOperation(_ message: String) {
@@ -305,160 +296,11 @@ final class SnapshotManager: ObservableObject {
         guard trimmed.count <= 128 else {
             throw SnapshotError.invalidName("Snapshot name must be 128 characters or fewer.")
         }
-        let invalid = CharacterSet.controlCharacters.union(.newlines)
+        let invalid = CharacterSet.controlCharacters.union(.newlines).union(CharacterSet(charactersIn: "/:"))
         if trimmed.rangeOfCharacter(from: invalid) != nil {
-            throw SnapshotError.invalidName("Snapshot name cannot contain control characters.")
+            throw SnapshotError.invalidName("Snapshot name cannot contain '/', ':', or control characters.")
         }
         return trimmed
-    }
-
-    // MARK: Background QMP / qemu-img operations
-
-    private nonisolated static func fetchSnapshots(
-        imageURL: URL?,
-        qmp: QmpClient?,
-        vmstateNode: String
-    ) throws -> [VMSnapshot] {
-        if let qmp {
-            let nodes = try qmp.queryNamedBlockNodes()
-            guard let node = nodes.first(where: { ($0["node-name"] as? String) == vmstateNode }),
-                  let image = node["image"] as? [String: Any],
-                  let rawList = image["snapshots"] as? [[String: Any]] else {
-                return []
-            }
-            return VMSnapshot.parse(from: rawList)
-        }
-
-        guard let imageURL else { return [] }
-        let vda = imageURL.appendingPathComponent("Data/vda.qcow2")
-        guard FileManager.default.fileExists(atPath: vda.path) else { return [] }
-        return try readOfflineSnapshots(of: vda)
-    }
-
-    private nonisolated static func liveDevicesContaining(
-        tag: String,
-        among devices: [String],
-        qmp: QmpClient
-    ) -> [String] {
-        guard let nodes = try? qmp.queryNamedBlockNodes() else { return devices }
-        var matched: [String] = []
-        for device in devices {
-            guard let node = nodes.first(where: { ($0["node-name"] as? String) == device }),
-                  let image = node["image"] as? [String: Any],
-                  let snaps = image["snapshots"] as? [[String: Any]] else { continue }
-            if snaps.contains(where: { ($0["name"] as? String) == tag }) {
-                matched.append(device)
-            }
-        }
-        return matched.isEmpty ? devices : matched
-    }
-
-    private nonisolated static func offlineQcow2Files(in imageURL: URL) -> [URL] {
-        let dataDir = imageURL.appendingPathComponent("Data")
-        let candidates = [
-            dataDir.appendingPathComponent("efi_vars.fd"),
-            dataDir.appendingPathComponent("vda.qcow2"),
-            dataDir.appendingPathComponent("vdb.qcow2"),
-        ]
-        return candidates.filter {
-            FileManager.default.fileExists(atPath: $0.path) && isQcow2File($0)
-        }
-    }
-
-    private nonisolated static func readOfflineSnapshots(of file: URL) throws -> [VMSnapshot] {
-        let data = try runQemuImg(["info", "--output=json", "-U", file.path])
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawList = json["snapshots"] as? [[String: Any]] else {
-            return []
-        }
-        return VMSnapshot.parse(from: rawList)
-    }
-
-    private nonisolated static func createOfflineSnapshot(name: String, imageURL: URL) throws {
-        let files = offlineQcow2Files(in: imageURL)
-        guard !files.isEmpty else {
-            throw SnapshotError.qemuImgFailed("No qcow2 disk images found.")
-        }
-        var created: [URL] = []
-        do {
-            for file in files {
-                _ = try runQemuImg(["snapshot", "-c", name, file.path])
-                created.append(file)
-            }
-        } catch {
-            for file in created {
-                _ = try? runQemuImg(["snapshot", "-d", name, file.path])
-            }
-            throw error
-        }
-    }
-
-    private nonisolated static func applyOfflineSnapshot(name: String, imageURL: URL) throws {
-        let files = offlineQcow2Files(in: imageURL)
-        for file in files {
-            let existing = (try? readOfflineSnapshots(of: file)) ?? []
-            if existing.contains(where: { $0.name == name }) {
-                _ = try runQemuImg(["snapshot", "-a", name, file.path])
-            }
-        }
-    }
-
-    private nonisolated static func deleteOfflineSnapshot(name: String, imageURL: URL) throws {
-        let files = offlineQcow2Files(in: imageURL)
-        for file in files {
-            let existing = (try? readOfflineSnapshots(of: file)) ?? []
-            if existing.contains(where: { $0.name == name }) {
-                _ = try runQemuImg(["snapshot", "-d", name, file.path])
-            }
-        }
-    }
-
-    private nonisolated static func runQemuImg(_ arguments: [String]) throws -> Data {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: qemuImgBinaryPath())
-        process.arguments = arguments
-
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-        try process.run()
-
-        // Drain stdout and stderr concurrently to avoid pipe buffer deadlocks.
-        var stdoutData = Data()
-        var stderrData = Data()
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-        process.waitUntilExit()
-        group.wait()
-
-        guard process.terminationStatus == 0 else {
-            let message = String(decoding: stderrData, as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            throw SnapshotError.qemuImgFailed(
-                message.isEmpty ? "qemu-img exited with status \(process.terminationStatus)" : message
-            )
-        }
-        return stdoutData
-    }
-
-    private nonisolated static func qemuImgBinaryPath() -> String {
-        let bundled = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Helpers/qemu-img").path
-        if FileManager.default.isExecutableFile(atPath: bundled) { return bundled }
-        for path in ["/opt/homebrew/bin/qemu-img", "/usr/local/bin/qemu-img"] {
-            if FileManager.default.isExecutableFile(atPath: path) { return path }
-        }
-        return "/opt/homebrew/bin/qemu-img"
     }
 
     private static let defaultNameFormatter: DateFormatter = {

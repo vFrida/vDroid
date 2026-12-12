@@ -13,7 +13,7 @@ struct vDroidApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        WindowGroup("vDroid") {
+        Window("vDroid", id: "main") {
             ContentView()
         }
         .defaultSize(width: 1100, height: 800)

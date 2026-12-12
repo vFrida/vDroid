@@ -2,18 +2,19 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-vDroid is a native macOS app that runs existing UTM/QEMU Android images
-(e.g. an Android 16 / EvolutionX 16 virtio image) inside a single window,
-without a separate QEMU window and without a VNC client.
+vDroid is a native macOS app (~3 MB, **zero external dependencies**) that runs
+UTM/QEMU Android 16 images (e.g. EvolutionX 16 `virtio_arm64`) inside a single
+window using **Apple `Virtualization.framework`** (`VZVirtualMachine`).
 
-It drives QEMU through official interfaces only:
+It requires **no QEMU, no `dbus-daemon`, no Homebrew, and no VNC**:
 
-- **QMP** (JSON over a Unix socket) for lifecycle and input
-- **QEMU D-Bus display** (`org.qemu.Display1`) for shared-memory scanout
+- **Pure-Swift `Qcow2Converter`**: converts `.qcow2` disks from `UTM-VM-*.zip` archives into APFS sparse `.raw` images on import
+- **Native `VZVirtualMachineView`**: hardware-accelerated display, mouse/trackpad/keyboard input, pause/resume, and screenshots
+- **Built-in ADB forwarding**: discovers the VM's `vmnet` IP and forwards `127.0.0.1:<adbPort>` → `<vmIP>:5555` via Apple `Network.framework`
+- **APFS copy-on-write snapshots**: instant disk clones via `clonefile()` plus live RAM+CPU state via `saveMachineStateTo` / `restoreMachineStateFrom`
+- **Native virtio peripherals**: `virtio-gpu` (1–4 scanouts), `virtio-sound` (CoreAudio), `virtiofs` shared folders, `virtio-console` serial log, and memory ballooning
 
-> Status: **Phase 1 MVP**. Embedded display, boot/stop/reset, image selection
-> and keyboard/mouse/wheel input work. Metal rendering, snapshots, audio UI,
-> clipboard and distribution packaging are still in progress.
+> Status: **v0.2.0 — Pure Swift Apple `Virtualization.framework`**. Zero third-party libraries; `vDroid.app` is ~3 MB (`vDroid-0.2.0.dmg` ~2.1 MB).
 
 ## Features
 
@@ -52,42 +53,22 @@ Startup sequence:
 ## Requirements
 
 - macOS 14 or newer, **Apple Silicon**
-- Xcode Command Line Tools / Swift 5.9+
-- Homebrew QEMU with D-Bus display support (`qemu-system-aarch64`, tested 11.1.4)
-- Homebrew `dbus-daemon`
-- Homebrew glib (`glib`, `gio`, `gobject`) and gettext — used by the display bridge
-- edk2 aarch64 firmware (`edk2-aarch64-code.fd`, shipped with QEMU)
-
-Install the runtime dependencies:
-
-```sh
-brew install qemu dbus glib gettext
-```
+- To build from source: Xcode Command Line Tools / Swift 5.9+ (no Homebrew packages required!)
 
 ## Build
 
 ```sh
 cd mac
-./build.sh                        # self-contained release .app -> mac/build/vDroid.app
-./build.sh --dmg                  # also create drag-to-Applications build/vDroid-<ver>.dmg
-./build.sh --debug --no-bundle-runtime  # fast dev build using Homebrew QEMU/dbus
+./build.sh                        # release .app -> mac/build/vDroid.app (~3 MB)
+./build.sh --dmg                  # also create drag-to-Applications build/vDroid-0.2.0.dmg (~2.1 MB)
+./build.sh --debug                # debug build
 ./build.sh --sign "Developer ID Application: ..."
 ./scripts/notarize.sh --sign "Developer ID Application: ..." --profile "vdroid-notary"
 ```
 
-`build.sh` compiles the Swift package, bundles `qemu-system-aarch64`, `qemu-img`,
-`dbus-daemon`, `edk2-aarch64-code.fd`, `keymaps`, and a private `dbus-session.conf`,
-recursively bundles all 29 non-system dylibs into `Contents/Frameworks` with `@rpath`
-install names (verified 0 Homebrew runtime references), signs QEMU with
-`com.apple.security.hypervisor`, and verifies the bundle with `codesign --verify --deep --strict`.
-
-For development you can also use SwiftPM directly (falls back to Homebrew QEMU/dbus):
-
-```sh
-cd mac
-swift build
-swift run vDroid
-```
+`build.sh` compiles the pure-Swift package, copies `AppIcon.icns`, signs with
+`com.apple.security.virtualization` (plus Hardened Runtime for real Developer IDs),
+and verifies the bundle with `codesign --verify --deep --strict`.
 
 ## Run
 
