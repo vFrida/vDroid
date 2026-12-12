@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var manager = VMManager()
+    @State private var sidePanel: SidePanel = .serial
 
     var body: some View {
         VStack(spacing: 0) {
@@ -10,7 +11,7 @@ struct ContentView: View {
             HSplitView {
                 DisplayPane(bridge: manager.display, input: manager.input)
                     .frame(minWidth: 480, minHeight: 640)
-                logPane
+                sidePane
                     .frame(minWidth: 280, idealWidth: 360)
             }
         }
@@ -57,28 +58,50 @@ struct ContentView: View {
         .padding(.vertical, 8)
     }
 
-    private var logPane: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("Log")
-                .font(.headline)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+    private var sidePane: some View {
+        VStack(spacing: 0) {
+            Picker("", selection: $sidePanel) {
+                ForEach(SidePanel.allCases) { panel in
+                    Text(panel.rawValue).tag(panel)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(6)
+
             Divider()
-            ScrollViewReader { proxy in
-                ScrollView {
-                    Text(manager.log)
-                        .font(.system(size: 11, design: .monospaced))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(8)
-                        .id("log-end")
-                }
-                .onChange(of: manager.log) {
-                    proxy.scrollTo("log-end", anchor: .bottom)
-                }
+
+            switch sidePanel {
+            case .serial:
+                SerialConsoleView(console: manager.serial)
+            case .log:
+                logPane
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
     }
+
+    private var logPane: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                Text(manager.log)
+                    .font(.system(size: 11, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .id("log-end")
+            }
+            .onChange(of: manager.log) {
+                proxy.scrollTo("log-end", anchor: .bottom)
+            }
+        }
+    }
+}
+
+private enum SidePanel: String, CaseIterable, Identifiable {
+    case serial = "Serial Console"
+    case log = "App Log"
+
+    var id: String { rawValue }
 }
 
 private struct DisplayStatus: View {
