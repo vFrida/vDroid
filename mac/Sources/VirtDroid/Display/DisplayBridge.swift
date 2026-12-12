@@ -1,16 +1,47 @@
 import CDBusDisplay
 import CoreGraphics
-import QuartzCore
 import Foundation
+import ImageIO
+
+/// An immutable view of one guest framebuffer update.
+struct DisplayFrame {
+    let data: Data
+    let width: Int
+    let height: Int
+    let stride: Int
+    /// Dirty region in framebuffer pixels since the previous `takeFrame()`.
+    let dirty: CGRect
+}
 
 final class DisplayBridge: ObservableObject {
-    @Published private(set) var image: CGImage?
     @Published private(set) var width: Int = 0
     @Published private(set) var height: Int = 0
     @Published private(set) var connected = false
 
+    /// Called on the main thread when a new update is available.
+    var onFrameUpdated: (() -> Void)?
+
+    private final class FrameBuffer {
+        var data: Data
+        let width: Int
+        let height: Int
+        let stride: Int
+
+        init(width: Int, height: Int, stride: Int) {
+            self.width = width
+            self.height = height
+            self.stride = stride
+            self.data = Data(count: stride * height)
+        }
+    }
+
+    private let lock = NSLock()
+    private var buffer: FrameBuffer?
+    private var generation: UInt64 = 0
+    private var deliveredGeneration: UInt64 = 0
+    private var pendingDirty: CGRect?
+    private var notifyScheduled = false
     private var handle: OpaquePointer?
-    private var lastFrameTime: CFTimeInterval = 0
 
     func start(busAddress: String, consolePath: String) throws {
         stop()
@@ -50,34 +81,46 @@ final class DisplayBridge: ObservableObject {
         }
         handle = nil
         connected = false
+
+        lock.lock()
+        buffer = nil
+        generation = 0
+        deliveredGeneration = 0
+        pendingDirty = nil
+        lock.unlock()
+
+        publishSize(0, 0)
     }
 
-    private func receiveFrame(data: UnsafePointer<UInt8>, width: UInt32, height: UInt32,
-                              stride: UInt32, format: UInt32,
-                              dirtyX: Int32, dirtyY: Int32,
-                              dirtyWidth: Int32, dirtyHeight: Int32) {
-        let now = CACurrentMediaTime()
-        guard now - lastFrameTime >= 1.0 / 30.0 else { return }
-        lastFrameTime = now
+    /// Latest frame plus the dirty region accumulated since the last call.
+    /// Returns nil when no new update has arrived.
+    func takeFrame() -> DisplayFrame? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let buffer, generation != deliveredGeneration else { return nil }
 
-        let length = Int(stride) * Int(height)
-        let buffer = Data(bytes: data, count: length)
-        let imageWidth = Int(width)
-        let imageHeight = Int(height)
+        deliveredGeneration = generation
+        let dirty = pendingDirty
+            ?? CGRect(x: 0, y: 0, width: buffer.width, height: buffer.height)
+        pendingDirty = nil
+        return DisplayFrame(data: buffer.data, width: buffer.width,
+                            height: buffer.height, stride: buffer.stride,
+                            dirty: dirty.integral)
+    }
 
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if let image = Self.makeImage(buffer: buffer, width: imageWidth,
-                                          height: imageHeight, stride: Int(stride)) {
-                self.image = image
-                self.width = imageWidth
-                self.height = imageHeight
-            }
+    func makeSnapshotImage() -> CGImage? {
+        lock.lock()
+        guard let buffer else {
+            lock.unlock()
+            return nil
         }
-    }
+        let data = buffer.data
+        let width = buffer.width
+        let height = buffer.height
+        let stride = buffer.stride
+        lock.unlock()
 
-    private static func makeImage(buffer: Data, width: Int, height: Int, stride: Int) -> CGImage? {
-        guard let provider = CGDataProvider(data: buffer as CFData) else { return nil }
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
         let bitmapInfo = CGBitmapInfo.byteOrder32Little.union(
             CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue)
         )
@@ -94,5 +137,106 @@ final class DisplayBridge: ObservableObject {
             shouldInterpolate: false,
             intent: .defaultIntent
         )
+    }
+
+    func saveSnapshot(to url: URL) throws {
+        guard let image = makeSnapshotImage() else {
+            throw NSError(domain: "VirtDroid.Display", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "还没有收到画面帧"])
+        }
+        guard let destination = CGImageDestinationCreateWithURL(
+            url as CFURL, "public.png" as CFString, 1, nil
+        ) else {
+            throw NSError(domain: "VirtDroid.Display", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "无法创建 PNG 文件"])
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw NSError(domain: "VirtDroid.Display", code: 4,
+                          userInfo: [NSLocalizedDescriptionKey: "写入 PNG 失败"])
+        }
+    }
+
+    // MARK: Frame intake (D-Bus thread)
+
+    private func receiveFrame(data: UnsafePointer<UInt8>, width: UInt32, height: UInt32,
+                              stride: UInt32, format: UInt32,
+                              dirtyX: Int32, dirtyY: Int32,
+                              dirtyWidth: Int32, dirtyHeight: Int32) {
+        let frameWidth = Int(width)
+        let frameHeight = Int(height)
+        let frameStride = Int(stride)
+        let bytesPerPixel = 4
+        guard frameWidth > 0, frameHeight > 0,
+              frameStride >= frameWidth * bytesPerPixel else { return }
+
+        let x0 = max(0, min(frameWidth, Int(dirtyX)))
+        let y0 = max(0, min(frameHeight, Int(dirtyY)))
+        let x1 = max(x0, min(frameWidth, Int(dirtyX) + Int(dirtyWidth)))
+        let y1 = max(y0, min(frameHeight, Int(dirtyY) + Int(dirtyHeight)))
+        guard x1 > x0, y1 > y0 else { return }
+
+        let dirty = CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+        let fullFrame = x0 == 0 && y0 == 0 && x1 == frameWidth && y1 == frameHeight
+        var sizeChanged = false
+
+        lock.lock()
+        if buffer == nil || buffer!.width != frameWidth
+            || buffer!.height != frameHeight || buffer!.stride != frameStride {
+            buffer = FrameBuffer(width: frameWidth, height: frameHeight, stride: frameStride)
+            sizeChanged = true
+        }
+        let target = buffer!
+        target.data.withUnsafeMutableBytes { raw in
+            guard let destination = raw.baseAddress else { return }
+            if sizeChanged || fullFrame {
+                for row in 0..<frameHeight {
+                    memcpy(destination + row * frameStride,
+                           data + row * frameStride,
+                           frameWidth * bytesPerPixel)
+                }
+            } else {
+                let rowBytes = dirty.width > 0 ? Int(dirty.width) * bytesPerPixel : 0
+                for row in y0..<y1 {
+                    memcpy(destination + row * frameStride + x0 * bytesPerPixel,
+                           data + row * frameStride + x0 * bytesPerPixel,
+                           rowBytes)
+                }
+            }
+        }
+        generation &+= 1
+        pendingDirty = pendingDirty.map { $0.union(dirty) } ?? dirty
+        lock.unlock()
+
+        if sizeChanged {
+            publishSize(frameWidth, frameHeight)
+        }
+        scheduleFrameNotification()
+    }
+
+    private func scheduleFrameNotification() {
+        lock.lock()
+        if notifyScheduled {
+            lock.unlock()
+            return
+        }
+        notifyScheduled = true
+        lock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            self.notifyScheduled = false
+            self.lock.unlock()
+            self.onFrameUpdated?()
+        }
+    }
+
+    private func publishSize(_ width: Int, _ height: Int) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if self.width != width { self.width = width }
+            if self.height != height { self.height = height }
+        }
     }
 }

@@ -1,0 +1,303 @@
+import AppKit
+import MetalKit
+
+/// Metal-backed guest display. Uploads only the dirty region supplied by
+/// `DisplayBridge` into a shared texture and presents it aspect-fit.
+final class DisplayMTKView: MTKView, MTKViewDelegate {
+    private let bridge: DisplayBridge
+    var input: InputController?
+
+    private var commandQueue: MTLCommandQueue?
+    private var pipeline: MTLRenderPipelineState?
+    private var sampler: MTLSamplerState?
+    private var texture: MTLTexture?
+
+    init(bridge: DisplayBridge) {
+        self.bridge = bridge
+        super.init(frame: .zero, device: MTLCreateSystemDefaultDevice())
+
+        colorPixelFormat = .bgra8Unorm
+        framebufferOnly = true
+        isPaused = true
+        enableSetNeedsDisplay = true
+        autoResizeDrawable = true
+        delegate = self
+        wantsLayer = true
+
+        setUpMetal()
+        bridge.onFrameUpdated = { [weak self] in
+            self?.needsDisplay = true
+        }
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func detach() {
+        bridge.onFrameUpdated = nil
+    }
+
+    private func setUpMetal() {
+        guard let device else { return }
+        commandQueue = device.makeCommandQueue()
+
+        do {
+            let library = try device.makeLibrary(source: Self.shaderSource, options: nil)
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = library.makeFunction(name: "vd_vertex")
+            descriptor.fragmentFunction = library.makeFunction(name: "vd_fragment")
+            descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+            pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+        } catch {
+            NSLog("VirtDroid: Metal pipeline setup failed: %@", error.localizedDescription)
+            return
+        }
+
+        let samplerDescriptor = MTLSamplerDescriptor()
+        samplerDescriptor.minFilter = .linear
+        samplerDescriptor.magFilter = .linear
+        samplerDescriptor.sAddressMode = .clampToEdge
+        samplerDescriptor.tAddressMode = .clampToEdge
+        sampler = device.makeSamplerState(descriptor: samplerDescriptor)
+    }
+
+    // MARK: MTKViewDelegate
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        needsDisplay = true
+    }
+
+    func draw(in view: MTKView) {
+        guard let commandQueue,
+              let drawable = currentDrawable,
+              let pass = currentRenderPassDescriptor else { return }
+
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+
+        if let update = bridge.takeFrame() {
+            upload(update)
+        }
+
+        guard let commandBuffer = commandQueue.makeCommandBuffer(),
+              let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+
+        if let pipeline, let texture, let sampler {
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setFragmentTexture(texture, index: 0)
+            encoder.setFragmentSamplerState(sampler, index: 0)
+
+            let target = drawableSize
+            if target.width > 0, target.height > 0 {
+                let scale = min(target.width / CGFloat(texture.width),
+                                target.height / CGFloat(texture.height))
+                let drawWidth = CGFloat(texture.width) * scale
+                let drawHeight = CGFloat(texture.height) * scale
+                encoder.setViewport(MTLViewport(
+                    originX: Double((target.width - drawWidth) / 2),
+                    originY: Double((target.height - drawHeight) / 2),
+                    width: Double(drawWidth),
+                    height: Double(drawHeight),
+                    znear: 0,
+                    zfar: 1
+                ))
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            }
+        }
+
+        encoder.endEncoding()
+        commandBuffer.present(drawable)
+        commandBuffer.commit()
+    }
+
+    private func upload(_ frame: DisplayFrame) {
+        guard let device else { return }
+
+        if texture == nil || texture!.width != frame.width || texture!.height != frame.height {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm,
+                width: frame.width,
+                height: frame.height,
+                mipmapped: false
+            )
+            descriptor.usage = .shaderRead
+            descriptor.storageMode = .shared
+            texture = device.makeTexture(descriptor: descriptor)
+            texture?.label = "VirtDroid scanout"
+        }
+        guard let texture else { return }
+
+        let bounds = CGRect(x: 0, y: 0, width: frame.width, height: frame.height)
+        let dirty = frame.dirty.integral.intersection(bounds)
+        guard !dirty.isNull, dirty.width >= 1, dirty.height >= 1 else { return }
+
+        let x = Int(dirty.minX)
+        let y = Int(dirty.minY)
+        let width = Int(dirty.width)
+        let height = Int(dirty.height)
+
+        frame.data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            if x == 0, y == 0, width == frame.width, height == frame.height {
+                texture.replace(
+                    region: MTLRegionMake2D(0, 0, frame.width, frame.height),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: frame.stride
+                )
+            } else {
+                let source = base.advanced(by: y * frame.stride + x * 4)
+                texture.replace(
+                    region: MTLRegionMake2D(x, y, width, height),
+                    mipmapLevel: 0,
+                    withBytes: source,
+                    bytesPerRow: frame.stride
+                )
+            }
+        }
+    }
+
+    private static let shaderSource = #"""
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct VertexOut {
+        float4 position [[position]];
+        float2 uv;
+    };
+
+    vertex VertexOut vd_vertex(uint vertexID [[vertex_id]]) {
+        const float2 positions[4] = {
+            float2(-1.0, 1.0), float2(1.0, 1.0),
+            float2(-1.0, -1.0), float2(1.0, -1.0)
+        };
+        const float2 uvs[4] = {
+            float2(0.0, 0.0), float2(1.0, 0.0),
+            float2(0.0, 1.0), float2(1.0, 1.0)
+        };
+        VertexOut out;
+        out.position = float4(positions[vertexID], 0.0, 1.0);
+        out.uv = uvs[vertexID];
+        return out;
+    }
+
+    fragment float4 vd_fragment(VertexOut in [[stage_in]],
+                                texture2d<float> scanout [[texture(0)]],
+                                sampler linearSampler [[sampler(0)]]) {
+        float4 color = scanout.sample(linearSampler, in.uv);
+        return float4(color.rgb, 1.0);
+    }
+    """#
+}
+
+// MARK: - Input
+
+extension DisplayMTKView {
+    override var acceptsFirstResponder: Bool { true }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.acceptsMouseMovedEvents = true
+        window?.makeFirstResponder(self)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas {
+            removeTrackingArea(area)
+        }
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.activeInKeyWindow, .mouseMoved, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+    }
+
+    /// The on-screen rect the guest framebuffer is drawn into, preserving aspect ratio.
+    private func imageRect() -> CGRect? {
+        guard bridge.width > 0, bridge.height > 0,
+              bounds.width > 0, bounds.height > 0 else { return nil }
+        let imageSize = NSSize(width: bridge.width, height: bridge.height)
+        let scale = min(bounds.width / imageSize.width, bounds.height / imageSize.height)
+        let drawSize = NSSize(width: imageSize.width * scale, height: imageSize.height * scale)
+        return CGRect(
+            x: bounds.midX - drawSize.width / 2,
+            y: bounds.midY - drawSize.height / 2,
+            width: drawSize.width,
+            height: drawSize.height
+        )
+    }
+
+    /// Normalized (0...1, top-left origin) pointer position for the given event.
+    private func normalizedPoint(for event: NSEvent) -> (Double, Double)? {
+        guard let rect = imageRect(), rect.width > 0, rect.height > 0 else { return nil }
+        let point = convert(event.locationInWindow, from: nil)
+        let nx = (point.x - rect.minX) / rect.width
+        // NSView is bottom-left origin; guest framebuffer is top-left origin.
+        let ny = 1.0 - (point.y - rect.minY) / rect.height
+        return (Double(nx), Double(ny))
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard let input, let p = normalizedPoint(for: event) else { return }
+        input.mouseMoved(normX: p.0, normY: p.1)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        mouseMoved(with: event)
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        mouseMoved(with: event)
+    }
+
+    override func otherMouseDragged(with event: NSEvent) {
+        mouseMoved(with: event)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        mouseMoved(with: event)
+        input?.mouseButton("left", down: true)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        input?.mouseButton("left", down: false)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        mouseMoved(with: event)
+        input?.mouseButton("right", down: true)
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        input?.mouseButton("right", down: false)
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        mouseMoved(with: event)
+        input?.mouseButton("middle", down: true)
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        input?.mouseButton("middle", down: false)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        input?.scroll(deltaY: event.scrollingDeltaY)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        input?.keyDown(event)
+    }
+
+    override func keyUp(with event: NSEvent) {
+        input?.keyUp(event)
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        input?.flagsChanged(event)
+    }
+}

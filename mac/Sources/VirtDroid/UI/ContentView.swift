@@ -49,11 +49,7 @@ struct ContentView: View {
 
             Spacer()
 
-            if manager.display.width > 0 {
-                Text("\(manager.display.width)x\(manager.display.height)")
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            }
+            DisplayStatus(bridge: manager.display)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -83,6 +79,18 @@ struct ContentView: View {
     }
 }
 
+private struct DisplayStatus: View {
+    @ObservedObject var bridge: DisplayBridge
+
+    var body: some View {
+        if bridge.width > 0 {
+            Text("\(bridge.width)x\(bridge.height)")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
 private struct DisplayPane: View {
     @ObservedObject var bridge: DisplayBridge
     let input: InputController?
@@ -90,9 +98,8 @@ private struct DisplayPane: View {
     var body: some View {
         ZStack {
             Color.black
-            if let image = bridge.image {
-                VMDisplayView(image: image, input: input)
-            } else {
+            VMDisplayView(bridge: bridge, input: input)
+            if bridge.width == 0 {
                 VStack(spacing: 8) {
                     Text("VirtDroid")
                         .font(.largeTitle.weight(.semibold))
@@ -100,6 +107,7 @@ private struct DisplayPane: View {
                         .foregroundStyle(.secondary)
                 }
                 .foregroundStyle(.white)
+                .allowsHitTesting(false)
             }
         }
     }
