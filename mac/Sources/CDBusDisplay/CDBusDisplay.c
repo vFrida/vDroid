@@ -395,3 +395,283 @@ void vd_dbus_display_free_error(char *message)
 {
     g_free(message);
 }
+
+/* MARK: - D-Bus Audio (org.qemu.Display1.AudioOutListener) */
+
+struct VDDbusAudio {
+    GMainContext *context;
+    GMainLoop *loop;
+    GThread *thread;
+    GDBusConnection *bus;
+    GDBusConnection *peer;
+    guint listener_reg;
+    VDAudioCallbacks callbacks;
+    void *user_data;
+};
+
+static const char *audio_out_listener_xml =
+    "<node>"
+    " <interface name='org.qemu.Display1.AudioOutListener'>"
+    "  <method name='Init'>"
+    "   <arg type='t' name='id' direction='in'/>"
+    "   <arg type='y' name='bits' direction='in'/>"
+    "   <arg type='b' name='is_signed' direction='in'/>"
+    "   <arg type='b' name='is_float' direction='in'/>"
+    "   <arg type='u' name='freq' direction='in'/>"
+    "   <arg type='y' name='nchannels' direction='in'/>"
+    "   <arg type='u' name='bytes_per_frame' direction='in'/>"
+    "   <arg type='u' name='bytes_per_second' direction='in'/>"
+    "   <arg type='b' name='be' direction='in'/>"
+    "  </method>"
+    "  <method name='Fini'>"
+    "   <arg type='t' name='id' direction='in'/>"
+    "  </method>"
+    "  <method name='SetEnabled'>"
+    "   <arg type='t' name='id' direction='in'/>"
+    "   <arg type='b' name='enabled' direction='in'/>"
+    "  </method>"
+    "  <method name='SetVolume'>"
+    "   <arg type='t' name='id' direction='in'/>"
+    "   <arg type='b' name='mute' direction='in'/>"
+    "   <arg type='ay' name='volume' direction='in'/>"
+    "  </method>"
+    "  <method name='Write'>"
+    "   <arg type='t' name='id' direction='in'/>"
+    "   <arg type='ay' name='data' direction='in'/>"
+    "  </method>"
+    " </interface>"
+    "</node>";
+
+static void handle_audio_method(GDBusConnection *connection,
+                                const gchar *sender,
+                                const gchar *object_path,
+                                const gchar *interface_name,
+                                const gchar *method_name,
+                                GVariant *parameters,
+                                GDBusMethodInvocation *invocation,
+                                gpointer user_data)
+{
+    (void)connection;
+    (void)sender;
+    (void)object_path;
+    (void)interface_name;
+
+    VDDbusAudio *audio = user_data;
+
+    if (g_strcmp0(method_name, "Init") == 0) {
+        guint64 id = 0;
+        guchar bits = 0, nchannels = 0;
+        gboolean is_signed = FALSE, is_float = FALSE, be = FALSE;
+        guint32 freq = 0, bytes_per_frame = 0, bytes_per_second = 0;
+        g_variant_get(parameters, "(tybbuyuub)",
+                      &id, &bits, &is_signed, &is_float, &freq,
+                      &nchannels, &bytes_per_frame, &bytes_per_second, &be);
+        if (audio->callbacks.on_init != NULL) {
+            audio->callbacks.on_init(audio->user_data, id, bits,
+                                     is_signed ? 1 : 0, is_float ? 1 : 0,
+                                     freq, nchannels, bytes_per_frame, be ? 1 : 0);
+        }
+    } else if (g_strcmp0(method_name, "Fini") == 0) {
+        guint64 id = 0;
+        g_variant_get(parameters, "(t)", &id);
+        if (audio->callbacks.on_fini != NULL) {
+            audio->callbacks.on_fini(audio->user_data, id);
+        }
+    } else if (g_strcmp0(method_name, "SetEnabled") == 0) {
+        guint64 id = 0;
+        gboolean enabled = FALSE;
+        g_variant_get(parameters, "(tb)", &id, &enabled);
+        if (audio->callbacks.on_enabled != NULL) {
+            audio->callbacks.on_enabled(audio->user_data, id, enabled ? 1 : 0);
+        }
+    } else if (g_strcmp0(method_name, "SetVolume") == 0) {
+        guint64 id = 0;
+        gboolean mute = FALSE;
+        GVariant *vol = NULL;
+        g_variant_get(parameters, "(tb@ay)", &id, &mute, &vol);
+        gsize len = 0;
+        const uint8_t *bytes = g_variant_get_fixed_array(vol, &len, sizeof(uint8_t));
+        if (audio->callbacks.on_volume != NULL) {
+            audio->callbacks.on_volume(audio->user_data, id, mute ? 1 : 0,
+                                       bytes, (uint32_t)len);
+        }
+        g_variant_unref(vol);
+    } else if (g_strcmp0(method_name, "Write") == 0) {
+        guint64 id = 0;
+        GVariant *data = NULL;
+        g_variant_get(parameters, "(t@ay)", &id, &data);
+        gsize len = 0;
+        const uint8_t *bytes = g_variant_get_fixed_array(data, &len, sizeof(uint8_t));
+        if (audio->callbacks.on_write != NULL && bytes != NULL && len > 0) {
+            audio->callbacks.on_write(audio->user_data, id, bytes, (uint32_t)len);
+        }
+        g_variant_unref(data);
+    }
+
+    g_dbus_method_invocation_return_value(invocation, NULL);
+}
+
+static gpointer audio_thread(gpointer user_data)
+{
+    VDDbusAudio *audio = user_data;
+    g_main_context_push_thread_default(audio->context);
+    g_main_loop_run(audio->loop);
+    g_main_context_pop_thread_default(audio->context);
+    return NULL;
+}
+
+VDDbusAudio *vd_dbus_audio_start(const char *bus_address,
+                                 const VDAudioCallbacks *callbacks,
+                                 void *user_data,
+                                 char **error_message)
+{
+    GError *error = NULL;
+    VDDbusAudio *audio = g_new0(VDDbusAudio, 1);
+    if (callbacks != NULL) {
+        audio->callbacks = *callbacks;
+    }
+    audio->user_data = user_data;
+    audio->context = g_main_context_new();
+    g_main_context_push_thread_default(audio->context);
+
+    audio->bus = g_dbus_connection_new_for_address_sync(
+        bus_address,
+        G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+            G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
+        NULL, NULL, &error);
+    if (audio->bus == NULL) {
+        set_error(error_message, error->message);
+        g_clear_error(&error);
+        g_main_context_pop_thread_default(audio->context);
+        vd_dbus_audio_stop(audio);
+        return NULL;
+    }
+
+    int sockets[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) {
+        set_error(error_message, "audio socketpair failed");
+        g_main_context_pop_thread_default(audio->context);
+        vd_dbus_audio_stop(audio);
+        return NULL;
+    }
+
+    GUnixFDList *fd_list = g_unix_fd_list_new();
+    if (g_unix_fd_list_append(fd_list, sockets[1], &error) < 0) {
+        set_error(error_message, error->message);
+        g_clear_error(&error);
+        close(sockets[0]);
+        close(sockets[1]);
+        g_object_unref(fd_list);
+        g_main_context_pop_thread_default(audio->context);
+        vd_dbus_audio_stop(audio);
+        return NULL;
+    }
+    close(sockets[1]);
+
+    GVariant *result = g_dbus_connection_call_with_unix_fd_list_sync(
+        audio->bus, "org.qemu", "/org/qemu/Display1/Audio", "org.qemu.Display1.Audio",
+        "RegisterOutListener", g_variant_new("(h)", 0), G_VARIANT_TYPE("()"),
+        G_DBUS_CALL_FLAGS_NONE, -1, fd_list, NULL, NULL, &error);
+    g_object_unref(fd_list);
+    if (result == NULL) {
+        set_error(error_message, error->message);
+        g_clear_error(&error);
+        close(sockets[0]);
+        g_main_context_pop_thread_default(audio->context);
+        vd_dbus_audio_stop(audio);
+        return NULL;
+    }
+    g_variant_unref(result);
+
+    GSocket *socket = g_socket_new_from_fd(sockets[0], &error);
+    if (socket == NULL) {
+        set_error(error_message, error->message);
+        g_clear_error(&error);
+        close(sockets[0]);
+        g_main_context_pop_thread_default(audio->context);
+        vd_dbus_audio_stop(audio);
+        return NULL;
+    }
+    GSocketConnection *connection = g_socket_connection_factory_create_connection(socket);
+    g_object_unref(socket);
+    audio->peer = g_dbus_connection_new_sync(
+        G_IO_STREAM(connection), NULL,
+        G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+            G_DBUS_CONNECTION_FLAGS_DELAY_MESSAGE_PROCESSING,
+        NULL, NULL, &error);
+    g_object_unref(connection);
+    if (audio->peer == NULL) {
+        set_error(error_message, error->message);
+        g_clear_error(&error);
+        g_main_context_pop_thread_default(audio->context);
+        vd_dbus_audio_stop(audio);
+        return NULL;
+    }
+
+    GDBusNodeInfo *node = g_dbus_node_info_new_for_xml(audio_out_listener_xml, &error);
+    if (node == NULL) {
+        set_error(error_message, error->message);
+        g_clear_error(&error);
+        g_main_context_pop_thread_default(audio->context);
+        vd_dbus_audio_stop(audio);
+        return NULL;
+    }
+
+    GDBusInterfaceVTable vtable = {0};
+    vtable.method_call = handle_audio_method;
+    audio->listener_reg = g_dbus_connection_register_object(
+        audio->peer, "/org/qemu/Display1/AudioOutListener", node->interfaces[0],
+        &vtable, audio, NULL, &error);
+    g_dbus_node_info_unref(node);
+    if (audio->listener_reg == 0) {
+        set_error(error_message, error->message);
+        g_clear_error(&error);
+        g_main_context_pop_thread_default(audio->context);
+        vd_dbus_audio_stop(audio);
+        return NULL;
+    }
+
+    g_dbus_connection_start_message_processing(audio->peer);
+
+    audio->loop = g_main_loop_new(audio->context, FALSE);
+    audio->thread = g_thread_new("virtdroid-audio", audio_thread, audio);
+
+    g_main_context_pop_thread_default(audio->context);
+    return audio;
+}
+
+void vd_dbus_audio_stop(VDDbusAudio *audio)
+{
+    if (audio == NULL) {
+        return;
+    }
+    if (audio->loop != NULL) {
+        g_main_loop_quit(audio->loop);
+    }
+    if (audio->thread != NULL) {
+        g_thread_join(audio->thread);
+        audio->thread = NULL;
+    }
+    if (audio->peer != NULL) {
+        if (audio->listener_reg != 0) {
+            g_dbus_connection_unregister_object(audio->peer, audio->listener_reg);
+            audio->listener_reg = 0;
+        }
+        g_dbus_connection_close_sync(audio->peer, NULL, NULL);
+        g_object_unref(audio->peer);
+        audio->peer = NULL;
+    }
+    if (audio->bus != NULL) {
+        g_object_unref(audio->bus);
+        audio->bus = NULL;
+    }
+    if (audio->loop != NULL) {
+        g_main_loop_unref(audio->loop);
+        audio->loop = NULL;
+    }
+    if (audio->context != NULL) {
+        g_main_context_unref(audio->context);
+        audio->context = NULL;
+    }
+    g_free(audio);
+}

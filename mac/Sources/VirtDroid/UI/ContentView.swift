@@ -10,7 +10,12 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            VMToolbar(manager: manager, snapshots: manager.snapshots, viewOptions: viewOptions)
+            VMToolbar(
+                manager: manager,
+                audio: manager.audio,
+                snapshots: manager.snapshots,
+                viewOptions: viewOptions
+            )
             if let error = manager.importError {
                 Divider()
                 importErrorBanner(error)
@@ -168,11 +173,23 @@ private enum SidePanel: String, CaseIterable, Identifiable {
 
 private struct VMToolbar: View {
     @ObservedObject var manager: VMManager
+    @ObservedObject var audio: AudioBridge
     @ObservedObject var snapshots: SnapshotManager
     @ObservedObject var viewOptions: DisplayViewOptions
+    @State private var showAudioPopover = false
 
     private var isBusy: Bool {
         manager.isImporting || snapshots.isBusy
+    }
+
+    private var speakerIcon: String {
+        if audio.isMuted || audio.volume <= 0.001 {
+            return "speaker.slash.fill"
+        } else if audio.volume < 0.5 {
+            return "speaker.wave.1.fill"
+        } else {
+            return "speaker.wave.2.fill"
+        }
     }
 
     var body: some View {
@@ -231,6 +248,36 @@ private struct VMToolbar: View {
 
             Button("Screenshot…") { manager.saveScreenshot() }
                 .disabled(!manager.isRunning)
+
+            Button {
+                showAudioPopover.toggle()
+            } label: {
+                Image(systemName: speakerIcon)
+                    .frame(width: 16)
+            }
+            .disabled(!manager.isRunning || !(manager.selectedVM?.settings.audioEnabled ?? true))
+            .help("Audio volume and mute")
+            .popover(isPresented: $showAudioPopover, arrowEdge: .bottom) {
+                HStack(spacing: 10) {
+                    Button {
+                        audio.toggleMute()
+                    } label: {
+                        Image(systemName: speakerIcon)
+                            .frame(width: 18)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(audio.isMuted ? "Unmute" : "Mute")
+
+                    Slider(value: $audio.volume, in: 0...1)
+                        .frame(width: 130)
+                        .disabled(audio.isMuted)
+
+                    Text("\(Int((audio.isMuted ? 0 : audio.volume) * 100))%")
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(width: 34, alignment: .trailing)
+                }
+                .padding(12)
+            }
 
             Menu("View") {
                 Button("Fit to Window") { viewOptions.fitToWindow() }

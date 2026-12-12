@@ -96,7 +96,15 @@
   - 移除冗余的 `usb-mouse` 设备，避免 QEMU 将 `btn`/`wheel` 路由给 `usb-mouse` 导致 Android `tablet2multitouch` 收不到点击事件
   - 坐标与按键事件合并为单次原子 `input-send-event`，并支持拖拽边缘钳制（下拉通知栏/底部上滑手势不断触）
   - MacBook 触控板双指上下/左右滑动转为原生触摸拖拽（保留 Android 原生惯性滚动与左右切屏）
-- 待办：音频（D-Bus Audio / 音量静音）、剪贴板、共享目录（virtio-9p）、多显示器
+- D-Bus 音频与音量控制已完成（`CDBusDisplay.c`、`VM/AudioBridge.swift`、`UI/ContentView.swift`）：
+  - QEMU 使用 `-audiodev dbus,id=audio0` 与 `-display dbus,...,audiodev=audio0`，App 侧实现 `org.qemu.Display1.AudioOutListener`（`Init` / `Fini` / `SetEnabled` / `SetVolume` / `Write`）
+  - 通过 `AVAudioEngine` + `AVAudioSourceNode` 与 `os_unfair_lock` 固定容量 Float32 环形缓冲区（~250ms 延迟上限）低延迟播放，空闲自动暂停
+  - 工具栏新增扬声器弹出面板，支持应用内静音切换与 0–100% 音量滑块（持久化记忆）
+  - 已验证：实机运行 `VM1` 出现 `audio listener registered`，与 D-Bus 显示链路协同正常
+- 共享目录（virtio-9p）已完成（`VM/VMImporter.swift`、`VM/VMManager.swift`、`UI/VMConfigSheet.swift`）：
+  - `VMSettings` 新增 `sharedFolderPath` / `sharedFolderReadOnly`（向后兼容旧 `virtdroid.json`），配置面板支持选择宿主机目录、只读开关与挂载命令提示
+  - 启动 QEMU 自动挂载 `-fsdev local,security_model=mapped-xattr` + `-device virtio-9p-pci,mount_tag=hostshare`（Android guest 内核已确认包含 `9p` 文件系统支持）
+- 待办：剪贴板、多显示器
 
 镜像配置要点：
 
@@ -226,7 +234,7 @@ macos-app/
 | 0 Spike | 私有 dbus + `-display dbus` + gdbus 枚举 + C/GDBus listener 验证 ScanoutMap、FD、帧率 | ✅ 已拿到 720x1280 首帧并渲染锁屏 | 完成 |
 | 1 MVP | Swift App 骨架、QMP、启动/停止/状态、D-Bus 显示、键盘鼠标、Metal 渲染 | 单窗口可显示 Android 并流畅操作 | 完成 |
 | 2 体验 | 全屏、缩放、串口、日志分栏 | 流畅度达标、可调试 | 完成 |
-| 3 完善 | 音频、剪贴板、快照、共享目录、多显示器 | 功能完整 | 进行中（快照已完成） |
+| 3 完善 | 音频、剪贴板、快照、共享目录、多显示器 | 功能完整 | 进行中（快照/导入配置/鼠标触控板/D-Bus 音频/共享目录已完成） |
 | 4 发布 | 正式签名、公证、DMG、自动更新 | 可分发安装 | 进行中（.app 组装/dylib 打包/ad-hoc 签名已完成） |
 
 ## 8. 风险与应对

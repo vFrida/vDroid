@@ -30,6 +30,48 @@ void vd_dbus_display_stop(VDDbusDisplay *display);
 
 void vd_dbus_display_free_error(char *message);
 
+typedef struct VDDbusAudio VDDbusAudio;
+
+typedef void (*VDAudioInitCallback)(void *user_data,
+                                    uint64_t stream_id,
+                                    uint8_t bits,
+                                    int is_signed,
+                                    int is_float,
+                                    uint32_t freq,
+                                    uint8_t nchannels,
+                                    uint32_t bytes_per_frame,
+                                    int big_endian);
+
+typedef void (*VDAudioFiniCallback)(void *user_data, uint64_t stream_id);
+
+typedef void (*VDAudioEnabledCallback)(void *user_data, uint64_t stream_id, int enabled);
+
+typedef void (*VDAudioVolumeCallback)(void *user_data,
+                                      uint64_t stream_id,
+                                      int mute,
+                                      const uint8_t *volume,
+                                      uint32_t volume_len);
+
+typedef void (*VDAudioWriteCallback)(void *user_data,
+                                     uint64_t stream_id,
+                                     const uint8_t *data,
+                                     uint32_t length);
+
+typedef struct VDAudioCallbacks {
+    VDAudioInitCallback on_init;
+    VDAudioFiniCallback on_fini;
+    VDAudioEnabledCallback on_enabled;
+    VDAudioVolumeCallback on_volume;
+    VDAudioWriteCallback on_write;
+} VDAudioCallbacks;
+
+VDDbusAudio *vd_dbus_audio_start(const char *bus_address,
+                                 const VDAudioCallbacks *callbacks,
+                                 void *user_data,
+                                 char **error_message);
+
+void vd_dbus_audio_stop(VDDbusAudio *audio);
+
 #ifdef __cplusplus
 }
 #endif

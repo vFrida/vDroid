@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 enum VMConfigSheetMode {
@@ -66,6 +67,8 @@ struct VMConfigSheet: View {
     @State private var adbPort: Int
     @State private var fastbootPort: Int
     @State private var audioEnabled: Bool
+    @State private var sharedFolderPath: String
+    @State private var sharedFolderReadOnly: Bool
 
     private let hostCPUs = max(2, ProcessInfo.processInfo.activeProcessorCount)
     private let memoryChoices: [Int]
@@ -104,6 +107,8 @@ struct VMConfigSheet: View {
         _adbPort = State(initialValue: initialSettings.adbPort)
         _fastbootPort = State(initialValue: initialSettings.fastbootPort)
         _audioEnabled = State(initialValue: initialSettings.audioEnabled)
+        _sharedFolderPath = State(initialValue: initialSettings.sharedFolderPath)
+        _sharedFolderReadOnly = State(initialValue: initialSettings.sharedFolderReadOnly)
     }
 
     private var validationError: String? {
@@ -209,7 +214,34 @@ struct VMConfigSheet: View {
                         }
                     }
 
-                    Toggle("Enable Audio Output (CoreAudio)", isOn: $audioEnabled)
+                    Toggle("Enable Audio Output (D-Bus → AVAudioEngine)", isOn: $audioEnabled)
+                }
+
+                Section("Shared Folder (virtio-9p)") {
+                    HStack(spacing: 8) {
+                        Text(sharedFolderPath.isEmpty ? "Not configured" : sharedFolderPath)
+                            .font(.caption)
+                            .foregroundStyle(sharedFolderPath.isEmpty ? .secondary : .primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("Choose…") {
+                            chooseSharedFolder()
+                        }
+                        if !sharedFolderPath.isEmpty {
+                            Button("Clear") {
+                                sharedFolderPath = ""
+                            }
+                        }
+                    }
+
+                    if !sharedFolderPath.isEmpty {
+                        Toggle("Read-Only", isOn: $sharedFolderReadOnly)
+                        Text("Guest mount: mount -t 9p -o trans=virtio,version=9p2000.L \(VMSettings.sharedFolderMountTag) /mnt/\(VMSettings.sharedFolderMountTag)")
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
                 }
             }
             .formStyle(.grouped)
@@ -242,7 +274,9 @@ struct VMConfigSheet: View {
                         lcdDensity: lcdDensity,
                         adbPort: adbPort,
                         fastbootPort: fastbootPort,
-                        audioEnabled: audioEnabled
+                        audioEnabled: audioEnabled,
+                        sharedFolderPath: sharedFolderPath,
+                        sharedFolderReadOnly: sharedFolderReadOnly
                     )
                     onConfirm(settings)
                 }
@@ -253,7 +287,19 @@ struct VMConfigSheet: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
         }
-        .frame(width: 500, height: 490)
+        .frame(width: 520, height: 570)
+    }
+
+    private func chooseSharedFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose a host folder to share with Android (virtio-9p)"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            sharedFolderPath = url.standardizedFileURL.path
+        }
     }
 
     private func syncPresetSelection() {

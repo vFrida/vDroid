@@ -20,6 +20,8 @@ struct VMConfig {
     var adbPort: Int = 5556
     var fastbootPort: Int = 5557
     var audioEnabled: Bool = true
+    var sharedFolderPath: String = ""
+    var sharedFolderReadOnly: Bool = false
 }
 
 @MainActor
@@ -39,6 +41,7 @@ final class VMManager: ObservableObject {
     @Published private(set) var input: InputController?
 
     let display = DisplayBridge()
+    let audio = AudioBridge()
     let serial = SerialConsole()
     let snapshots = SnapshotManager()
 
@@ -120,7 +123,9 @@ final class VMManager: ObservableObject {
             lcdDensity: entry.settings.lcdDensity,
             adbPort: entry.settings.adbPort,
             fastbootPort: entry.settings.fastbootPort,
-            audioEnabled: entry.settings.audioEnabled
+            audioEnabled: entry.settings.audioEnabled,
+            sharedFolderPath: entry.settings.sharedFolderPath,
+            sharedFolderReadOnly: entry.settings.sharedFolderReadOnly
         )
         imagePath = entry.url.path
         logHandle = nil
@@ -259,6 +264,7 @@ final class VMManager: ObservableObject {
         qmp?.close()
         qmp = nil
         snapshots.configure(imageURL: config?.image, qmp: nil, snapshotDevices: [])
+        audio.stop()
         display.stop()
         serial.stop()
         input = nil
@@ -282,6 +288,7 @@ final class VMManager: ObservableObject {
         qmp?.close()
         qmp = nil
         snapshots.configure(imageURL: config?.image, qmp: nil, snapshotDevices: [])
+        audio.stop()
         display.stop()
         serial.stop()
         input = nil
@@ -422,11 +429,32 @@ final class VMManager: ObservableObject {
             qemuArgs.append(contentsOf: [
                 "-device", "intel-hda",
                 "-device", "hda-output,audiodev=audio0",
-                "-audiodev", "coreaudio,id=audio0",
+                "-audiodev", "dbus,id=audio0",
             ])
         }
+        let sharedPath = config.sharedFolderPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sharedPath.isEmpty {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: sharedPath, isDirectory: &isDir), isDir.boolValue {
+                let escaped = sharedPath.replacingOccurrences(of: ",", with: ",,")
+                var fsdev = "local,id=fsdev0,path=\(escaped),security_model=mapped-xattr"
+                if config.sharedFolderReadOnly {
+                    fsdev += ",readonly=on"
+                }
+                qemuArgs.append(contentsOf: [
+                    "-fsdev", fsdev,
+                    "-device", "virtio-9p-pci,fsdev=fsdev0,mount_tag=\(VMSettings.sharedFolderMountTag)",
+                ])
+                appendLog("shared folder (9p tag=\(VMSettings.sharedFolderMountTag)\(config.sharedFolderReadOnly ? ", ro" : "")): \(sharedPath)")
+            } else {
+                appendLog("shared folder skipped (not found): \(sharedPath)")
+            }
+        }
+        let displayArg = config.audioEnabled
+            ? "dbus,addr=unix:path=\(busPath),gl=off,audiodev=audio0"
+            : "dbus,addr=unix:path=\(busPath),gl=off"
         qemuArgs.append(contentsOf: [
-            "-display", "dbus,addr=unix:path=\(busPath),gl=off",
+            "-display", displayArg,
             "-qmp", "unix:\(qmpPath),server=on,wait=off",
             "-chardev", "socket,id=serial0,path=\(serialSocketPath),server=on,wait=off,logfile=\(serialPath),logappend=on",
             "-serial", "chardev:serial0",
@@ -457,6 +485,15 @@ final class VMManager: ObservableObject {
         try display.start(busAddress: "unix:path=\(busPath)",
                           consolePath: "/org/qemu/Display1/Console_0")
         appendLog("display listener registered")
+
+        if config.audioEnabled {
+            do {
+                try audio.start(busAddress: "unix:path=\(busPath)")
+                appendLog("audio listener registered")
+            } catch {
+                appendLog("audio listener failed: \(error.localizedDescription)")
+            }
+        }
 
         input = InputController(client: client)
 

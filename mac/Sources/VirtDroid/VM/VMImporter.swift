@@ -10,9 +10,50 @@ struct VMSettings: Codable, Equatable, Hashable {
     var adbPort: Int
     var fastbootPort: Int
     var audioEnabled: Bool
+    var sharedFolderPath: String
+    var sharedFolderReadOnly: Bool
 
     static let defaultResolution = "720x1280"
     static let defaultDensity = 320
+    static let sharedFolderMountTag = "hostshare"
+
+    init(
+        displayName: String,
+        cpus: Int,
+        memoryMB: Int,
+        resolution: String,
+        lcdDensity: Int,
+        adbPort: Int,
+        fastbootPort: Int,
+        audioEnabled: Bool,
+        sharedFolderPath: String = "",
+        sharedFolderReadOnly: Bool = false
+    ) {
+        self.displayName = displayName
+        self.cpus = cpus
+        self.memoryMB = memoryMB
+        self.resolution = resolution
+        self.lcdDensity = lcdDensity
+        self.adbPort = adbPort
+        self.fastbootPort = fastbootPort
+        self.audioEnabled = audioEnabled
+        self.sharedFolderPath = sharedFolderPath
+        self.sharedFolderReadOnly = sharedFolderReadOnly
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        cpus = try c.decode(Int.self, forKey: .cpus)
+        memoryMB = try c.decode(Int.self, forKey: .memoryMB)
+        resolution = try c.decodeIfPresent(String.self, forKey: .resolution) ?? Self.defaultResolution
+        lcdDensity = try c.decodeIfPresent(Int.self, forKey: .lcdDensity) ?? Self.defaultDensity
+        adbPort = try c.decodeIfPresent(Int.self, forKey: .adbPort) ?? 5556
+        fastbootPort = try c.decodeIfPresent(Int.self, forKey: .fastbootPort) ?? 5557
+        audioEnabled = try c.decodeIfPresent(Bool.self, forKey: .audioEnabled) ?? true
+        sharedFolderPath = try c.decodeIfPresent(String.self, forKey: .sharedFolderPath) ?? ""
+        sharedFolderReadOnly = try c.decodeIfPresent(Bool.self, forKey: .sharedFolderReadOnly) ?? false
+    }
 
     static func defaults(name: String, memoryMB: Int? = nil, cpus: Int? = nil) -> VMSettings {
         let hostCPUs = max(2, ProcessInfo.processInfo.activeProcessorCount)
@@ -28,7 +69,9 @@ struct VMSettings: Codable, Equatable, Hashable {
             lcdDensity: defaultDensity,
             adbPort: 5556,
             fastbootPort: 5557,
-            audioEnabled: true
+            audioEnabled: true,
+            sharedFolderPath: "",
+            sharedFolderReadOnly: false
         )
     }
 }
