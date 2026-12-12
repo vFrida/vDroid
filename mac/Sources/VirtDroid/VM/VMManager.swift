@@ -3,21 +3,38 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct PendingZipImport: Identifiable {
+    let id = UUID()
+    let zipURL: URL
+    let initialSettings: VMSettings
+}
+
 struct VMConfig {
     var name: String
+    var runtimeID: String
     var image: URL
     var memoryMB: Int = 2048
     var cpus: Int = 4
+    var resolution: String = VMSettings.defaultResolution
+    var lcdDensity: Int = VMSettings.defaultDensity
     var adbPort: Int = 5556
     var fastbootPort: Int = 5557
+    var audioEnabled: Bool = true
 }
 
 @MainActor
 final class VMManager: ObservableObject {
     @Published private(set) var status = "Stopped"
     @Published private(set) var isRunning = false
+    @Published private(set) var isImporting = false
+    @Published private(set) var importStatus: String?
+    @Published private(set) var importError: String?
     @Published private(set) var log = ""
-    @Published private(set) var imagePath = "Not selected"
+    @Published private(set) var imagePath = "No VM selected"
+    @Published private(set) var availableVMs: [VMEntry] = []
+    @Published private(set) var selectedVM: VMEntry?
+    @Published var pendingZipImport: PendingZipImport?
+    @Published var isEditingSettings = false
     @Published private(set) var qemuPath = ""
     @Published private(set) var input: InputController?
 
@@ -52,54 +69,177 @@ final class VMManager: ObservableObject {
         }
     }
 
-    func selectDefaultImage() {
-        if let override = ProcessInfo.processInfo.environment["VIRTDROID_IMAGE"], !override.isEmpty {
-            let url = URL(fileURLWithPath: override).standardizedFileURL
-            if FileManager.default.fileExists(atPath: url.path) {
-                applyImage(url)
-                return
-            }
-        }
+    func loadInitialState() {
+        refreshLibrary()
+
         if let saved = UserDefaults.standard.string(forKey: Self.selectedImageKey) {
             let url = URL(fileURLWithPath: saved).standardizedFileURL
-            if FileManager.default.fileExists(atPath: url.path) {
-                applyImage(url)
+            if url.pathExtension.lowercased() == "utm", VMImporter.isValidUTMBundle(url) {
+                selectVM(VMImporter.makeEntry(for: url))
                 return
             }
         }
-        guard let image = Self.findDefaultImage() else {
-            imagePath = "No .utm image found"
+
+        if let first = availableVMs.first {
+            selectVM(first)
+        } else {
+            selectedVM = nil
+            config = nil
+            imagePath = "No VM selected"
+            snapshots.configure(imageURL: nil, qmp: nil, snapshotDevices: [])
+        }
+    }
+
+    func refreshLibrary() {
+        var entries = VMImporter.listManagedVMs()
+        if let selectedVM, !entries.contains(where: { $0.id == selectedVM.id }),
+           VMImporter.isValidUTMBundle(selectedVM.url) {
+            entries.insert(selectedVM, at: 0)
+        }
+        availableVMs = entries
+    }
+
+    func selectVM(_ entry: VMEntry) {
+        guard !isRunning, !isImporting else { return }
+        let missing = VMImporter.missingFiles(inUTMBundle: entry.url)
+        guard missing.isEmpty else {
+            importError = VMImportError.missingRequiredFiles(missing).localizedDescription
+            appendLog("invalid .utm bundle (\(entry.url.path)): missing \(missing.joined(separator: ", "))")
             return
         }
-        applyImage(image)
+
+        importError = nil
+        selectedVM = entry
+        config = VMConfig(
+            name: entry.name,
+            runtimeID: entry.runtimeID,
+            image: entry.url,
+            memoryMB: entry.settings.memoryMB,
+            cpus: entry.settings.cpus,
+            resolution: entry.settings.resolution,
+            lcdDensity: entry.settings.lcdDensity,
+            adbPort: entry.settings.adbPort,
+            fastbootPort: entry.settings.fastbootPort,
+            audioEnabled: entry.settings.audioEnabled
+        )
+        imagePath = entry.url.path
+        logHandle = nil
+        UserDefaults.standard.set(entry.url.path, forKey: Self.selectedImageKey)
+        appendLog("selected VM: \(entry.name) (\(entry.settings.cpus) vCPU, \(entry.settings.memoryMB) MB, \(entry.settings.resolution.isEmpty ? "default" : entry.settings.resolution))")
+
+        refreshLibrary()
+        snapshots.configure(imageURL: entry.url, qmp: nil, snapshotDevices: [])
+        snapshots.refresh()
+    }
+
+    func importZip() {
+        guard !isRunning, !isImporting else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Select a UTM Android VM archive (UTM-VM-*.zip)"
+        panel.prompt = "Configure VM…"
+        panel.allowedContentTypes = [.zip]
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        beginImportZip(from: url.standardizedFileURL)
+    }
+
+    func beginImportZip(from url: URL) {
+        guard !isRunning, !isImporting else { return }
+        let defaults = VMSettings.defaults(name: VMImporter.defaultNameForArchive(url))
+        pendingZipImport = PendingZipImport(zipURL: url, initialSettings: defaults)
+    }
+
+    func confirmImportZip(from url: URL, settings: VMSettings) {
+        guard !isRunning, !isImporting else { return }
+        pendingZipImport = nil
+        let fileName = url.lastPathComponent
+        isImporting = true
+        importError = nil
+        importStatus = "Extracting \(fileName)…"
+        status = "Importing"
+        appendLog("importing archive: \(url.path) as '\(settings.displayName)' (\(settings.cpus) vCPU, \(settings.memoryMB) MB, \(settings.resolution))")
+
+        Task {
+            do {
+                let entry = try await Task.detached(priority: .userInitiated) {
+                    try VMImporter.importZip(at: url, settings: settings)
+                }.value
+                self.isImporting = false
+                self.importStatus = nil
+                self.status = "Stopped"
+                self.selectVM(entry)
+                self.appendLog("created Android VM '\(entry.name)'")
+            } catch {
+                self.isImporting = false
+                self.importStatus = nil
+                self.importError = error.localizedDescription
+                self.status = "Error"
+                self.appendLog("import failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func updateSelectedVMSettings(_ settings: VMSettings) {
+        guard !isRunning, !isImporting, let current = selectedVM else { return }
+        do {
+            try VMImporter.saveSettings(settings, in: current.url)
+            let patched = VMImporter.applyDisplayConfigIfNeeded(
+                in: current.url,
+                resolution: settings.resolution,
+                lcdDensity: settings.lcdDensity
+            )
+            let updated = VMImporter.makeEntry(for: current.url, isManaged: current.isManaged)
+            selectVM(updated)
+            appendLog("updated VM settings: \(settings.cpus) vCPU, \(settings.memoryMB) MB, \(settings.resolution.isEmpty ? "default" : settings.resolution), ADB:\(settings.adbPort)\(patched ? " (vendor_boot updated)" : "")")
+        } catch {
+            importError = "Failed to save VM settings: \(error.localizedDescription)"
+            appendLog("save settings failed: \(error.localizedDescription)")
+        }
     }
 
     func chooseImage() {
+        guard !isRunning, !isImporting else { return }
         let panel = NSOpenPanel()
-        panel.title = "Select a UTM virtual machine (.utm)"
+        panel.title = "Open an existing .utm bundle or UTM-VM-*.zip archive"
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         panel.treatsFilePackagesAsDirectories = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        applyImage(url.standardizedFileURL)
+        openSelectedURL(url.standardizedFileURL)
     }
 
-    private func applyImage(_ url: URL) {
-        guard url.pathExtension.lowercased() == "utm" else {
-            appendLog("not a .utm bundle: \(url.path)")
-            return
+    @discardableResult
+    func openSelectedURL(_ url: URL) -> Bool {
+        guard !isRunning, !isImporting else { return false }
+        switch url.pathExtension.lowercased() {
+        case "zip":
+            beginImportZip(from: url)
+            return true
+        case "utm":
+            selectVM(VMImporter.makeEntry(for: url))
+            return true
+        default:
+            importError = VMImportError.unsupportedFile(url.lastPathComponent).localizedDescription
+            appendLog("unsupported file: \(url.path)")
+            return false
         }
-        config = VMConfig(name: url.deletingPathExtension().lastPathComponent, image: url)
-        imagePath = url.path
-        UserDefaults.standard.set(url.path, forKey: Self.selectedImageKey)
-        appendLog("image: \(url.path)")
-        snapshots.configure(imageURL: url, qmp: nil, snapshotDevices: [])
-        snapshots.refresh()
+    }
+
+    func revealVMsFolder() {
+        if let dir = try? VMImporter.ensureLibraryDirectory() {
+            NSWorkspace.shared.open(dir)
+        }
+    }
+
+    func clearImportError() {
+        importError = nil
     }
 
     func start() {
-        guard !isRunning else { return }
+        guard !isRunning, !isImporting else { return }
         do {
             try startVM()
         } catch {
@@ -182,11 +322,11 @@ final class VMManager: ObservableObject {
 
     private func startVM() throws {
         if config == nil {
-            selectDefaultImage()
+            loadInitialState()
         }
         guard let config else {
             throw NSError(domain: "VirtDroid", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "请先选择 .utm 镜像"])
+                          userInfo: [NSLocalizedDescriptionKey: "请先导入 UTM-VM-*.zip 或选择 .utm 镜像"])
         }
 
         let dataDirectory = config.image.appendingPathComponent("Data")
@@ -200,10 +340,20 @@ final class VMManager: ObservableObject {
             }
         }
 
+        if VMImporter.applyDisplayConfigIfNeeded(
+            in: config.image,
+            resolution: config.resolution,
+            lcdDensity: config.lcdDensity
+        ) {
+            appendLog("updated vendor_boot display config (\(config.resolution.isEmpty ? "default" : config.resolution), \(config.lcdDensity) dpi)")
+        }
+
         let state = try makeStateDirectory(name: config.name)
         stateDirectory = state
+        // Keep the socket directory name short so Unix socket paths stay well
+        // below macOS's 104-byte sockaddr_un.sun_path limit even for long VM names.
         let runtime = FileManager.default.temporaryDirectory
-            .appendingPathComponent("VirtDroid-\(config.name)", isDirectory: true)
+            .appendingPathComponent("vd-\(config.runtimeID)", isDirectory: true)
         try FileManager.default.createDirectory(at: runtime, withIntermediateDirectories: true)
         let busPath = runtime.appendingPathComponent("bus.sock").path
         let qmpPath = runtime.appendingPathComponent("qmp.sock").path
@@ -248,7 +398,7 @@ final class VMManager: ObservableObject {
         let qemu = Process()
         qemu.executableURL = URL(fileURLWithPath: Self.qemuBinaryPath())
         qemu.currentDirectoryURL = dataDirectory
-        qemu.arguments = [
+        var qemuArgs = [
             "-machine", "virt",
             "-accel", "hvf",
             "-cpu", "host",
@@ -268,15 +418,22 @@ final class VMManager: ObservableObject {
             "-device", "usb-mouse,bus=usb-bus.0",
             "-device", "virtio-rng-pci",
             "-device", "virtio-gpu-pci",
-            "-device", "intel-hda",
-            "-device", "hda-output,audiodev=audio0",
-            "-audiodev", "coreaudio,id=audio0",
+        ]
+        if config.audioEnabled {
+            qemuArgs.append(contentsOf: [
+                "-device", "intel-hda",
+                "-device", "hda-output,audiodev=audio0",
+                "-audiodev", "coreaudio,id=audio0",
+            ])
+        }
+        qemuArgs.append(contentsOf: [
             "-display", "dbus,addr=unix:path=\(busPath),gl=off",
             "-qmp", "unix:\(qmpPath),server=on,wait=off",
             "-chardev", "socket,id=serial0,path=\(serialSocketPath),server=on,wait=off,logfile=\(serialPath),logappend=on",
             "-serial", "chardev:serial0",
             "-pidfile", runtime.appendingPathComponent("qemu.pid").path,
-        ]
+        ])
+        qemu.arguments = qemuArgs
         qemu.standardOutput = try FileHandle(forWritingTo: URL(fileURLWithPath: qemuLogPath))
         qemu.standardError = qemu.standardOutput
         try qemu.run()
@@ -311,6 +468,7 @@ final class VMManager: ObservableObject {
     private func makeStateDirectory(name: String) throws -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("VirtDroid", isDirectory: true)
+            .appendingPathComponent("Logs", isDirectory: true)
             .appendingPathComponent(name, isDirectory: true)
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         if logHandle == nil {
@@ -354,30 +512,6 @@ final class VMManager: ObservableObject {
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         return formatter
     }()
-
-    private static func findDefaultImage() -> URL? {
-        if let override = ProcessInfo.processInfo.environment["VIRTDROID_IMAGE"], !override.isEmpty {
-            return URL(fileURLWithPath: override).standardizedFileURL
-        }
-        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let candidates = [
-            cwd.appendingPathComponent("../EX16"),
-            cwd.appendingPathComponent("EX16"),
-            cwd.appendingPathComponent("../LOS"),
-            cwd.appendingPathComponent("LOS"),
-            home.appendingPathComponent("android-lineage-qemu/EX16"),
-        ]
-        for directory in candidates {
-            guard let entries = try? FileManager.default.contentsOfDirectory(
-                at: directory, includingPropertiesForKeys: nil
-            ) else { continue }
-            if let image = entries.first(where: { $0.pathExtension == "utm" }) {
-                return image.standardizedFileURL
-            }
-        }
-        return nil
-    }
 
     private static func qemuBinaryPath() -> String {
         for path in ["/opt/homebrew/bin/qemu-system-aarch64", "/usr/local/bin/qemu-system-aarch64"] {

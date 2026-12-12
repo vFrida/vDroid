@@ -1,29 +1,116 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @StateObject private var manager = VMManager()
     @ObservedObject private var viewOptions = DisplayViewOptions.shared
     @State private var sidePanel: SidePanel = .serial
+    @State private var isDropTargeted = false
 
     var body: some View {
         VStack(spacing: 0) {
             VMToolbar(manager: manager, snapshots: manager.snapshots, viewOptions: viewOptions)
+            if let error = manager.importError {
+                Divider()
+                importErrorBanner(error)
+            }
             Divider()
             HSplitView {
-                DisplayPane(bridge: manager.display, input: manager.input, options: viewOptions)
-                    .frame(minWidth: 480, minHeight: 640)
+                DisplayPane(
+                    manager: manager,
+                    bridge: manager.display,
+                    input: manager.input,
+                    options: viewOptions,
+                    isDropTargeted: isDropTargeted
+                )
+                .frame(minWidth: 480, minHeight: 640)
                 sidePane
                     .frame(minWidth: 280, idealWidth: 360)
             }
         }
         .onAppear {
-            manager.selectDefaultImage()
-            if CommandLine.arguments.contains("--autostart") {
+            manager.loadInitialState()
+            if CommandLine.arguments.contains("--autostart"), manager.selectedVM != nil {
                 manager.start()
             }
         }
-        .frame(minWidth: 900, minHeight: 680)
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDrop(providers)
+        }
+        .sheet(item: $manager.pendingZipImport) { pending in
+            VMConfigSheet(
+                mode: .create(archiveURL: pending.zipURL),
+                initialSettings: pending.initialSettings,
+                onCancel: {
+                    manager.pendingZipImport = nil
+                },
+                onConfirm: { settings in
+                    manager.confirmImportZip(from: pending.zipURL, settings: settings)
+                }
+            )
+        }
+        .sheet(isPresented: $manager.isEditingSettings) {
+            if let vm = manager.selectedVM {
+                VMConfigSheet(
+                    mode: .edit(bundleURL: vm.url),
+                    initialSettings: vm.settings,
+                    onCancel: {
+                        manager.isEditingSettings = false
+                    },
+                    onConfirm: { settings in
+                        manager.isEditingSettings = false
+                        manager.updateSelectedVMSettings(settings)
+                    }
+                )
+            }
+        }
+        .frame(minWidth: 960, minHeight: 680)
+    }
+
+    private func importErrorBanner(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            Text(message)
+                .font(.caption)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+            Button {
+                manager.clearImportError()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.12))
+    }
+
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard !manager.isRunning, !manager.isImporting else { return false }
+        guard let provider = providers.first(where: {
+            $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+        }) else {
+            return false
+        }
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            let url: URL?
+            if let data = item as? Data {
+                url = URL(dataRepresentation: data, relativeTo: nil)
+            } else if let direct = item as? URL {
+                url = direct
+            } else {
+                url = nil
+            }
+            guard let url else { return }
+            DispatchQueue.main.async {
+                manager.openSelectedURL(url.standardizedFileURL)
+            }
+        }
+        return true
     }
 
     private var sidePane: some View {
@@ -46,7 +133,7 @@ struct ContentView: View {
                 SnapshotsView(
                     snapshots: manager.snapshots,
                     isVMRunning: manager.isRunning,
-                    hasImage: manager.imagePath.hasSuffix(".utm")
+                    hasImage: manager.selectedVM != nil
                 )
             case .log:
                 logPane
@@ -84,21 +171,67 @@ private struct VMToolbar: View {
     @ObservedObject var snapshots: SnapshotManager
     @ObservedObject var viewOptions: DisplayViewOptions
 
+    private var isBusy: Bool {
+        manager.isImporting || snapshots.isBusy
+    }
+
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Button("Start") { manager.start() }
-                .disabled(manager.isRunning || snapshots.isBusy)
+                .disabled(manager.isRunning || manager.selectedVM == nil || isBusy)
             Button("Stop") { manager.stop() }
-                .disabled(!manager.isRunning || snapshots.isBusy)
+                .disabled(!manager.isRunning || isBusy)
             Button("Reset") { manager.reset() }
-                .disabled(!manager.isRunning || snapshots.isBusy)
+                .disabled(!manager.isRunning || isBusy)
 
             Divider().frame(height: 20)
 
-            Button("Choose .utm…") { manager.chooseImage() }
-                .disabled(manager.isRunning || snapshots.isBusy)
+            Menu {
+                if !manager.availableVMs.isEmpty {
+                    Section("Android Environments") {
+                        ForEach(manager.availableVMs) { vm in
+                            Button {
+                                manager.selectVM(vm)
+                            } label: {
+                                if manager.selectedVM?.id == vm.id {
+                                    Label(vm.name, systemImage: "checkmark")
+                                } else {
+                                    Text(vm.name)
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                }
+                Button("Import UTM-VM-*.zip…") { manager.importZip() }
+                Button("Open existing .utm…") { manager.chooseImage() }
+                if manager.selectedVM != nil {
+                    Button("VM Settings…") { manager.isEditingSettings = true }
+                }
+                Divider()
+                Button("Reveal VMs Folder") { manager.revealVMsFolder() }
+            } label: {
+                Label(manager.selectedVM?.name ?? "Select Android VM", systemImage: "desktopcomputer")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .frame(maxWidth: 240)
+            .disabled(manager.isRunning || isBusy)
+
+            Button("Import .zip…") { manager.importZip() }
+                .disabled(manager.isRunning || isBusy)
+
+            Button {
+                manager.isEditingSettings = true
+            } label: {
+                Label("Settings", systemImage: "slider.horizontal.3")
+            }
+            .disabled(manager.isRunning || manager.selectedVM == nil || isBusy)
+            .help("Configure CPU, memory, display resolution, and ports")
+
             Button("Screenshot…") { manager.saveScreenshot() }
                 .disabled(!manager.isRunning)
+
             Menu("View") {
                 Button("Fit to Window") { viewOptions.fitToWindow() }
                 Button("Actual Size") { viewOptions.actualSize() }
@@ -113,11 +246,12 @@ private struct VMToolbar: View {
 
             Divider().frame(height: 20)
 
-            Text(snapshots.busyMessage ?? manager.status)
-                .font(.system(.body, design: .monospaced))
-            Text(manager.imagePath)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            if manager.isImporting || snapshots.isBusy {
+                ProgressView()
+                    .controlSize(.small)
+            }
+            Text(manager.importStatus ?? snapshots.busyMessage ?? manager.status)
+                .font(.system(.caption, design: .monospaced))
                 .lineLimit(1)
                 .truncationMode(.middle)
 
@@ -143,24 +277,113 @@ private struct DisplayStatus: View {
 }
 
 private struct DisplayPane: View {
+    @ObservedObject var manager: VMManager
     @ObservedObject var bridge: DisplayBridge
     let input: InputController?
     @ObservedObject var options: DisplayViewOptions
+    let isDropTargeted: Bool
 
     var body: some View {
         ZStack {
             Color.black
             VMDisplayView(bridge: bridge, input: input, options: options)
+
             if bridge.width == 0 {
-                VStack(spacing: 8) {
-                    Text("VirtDroid")
-                        .font(.largeTitle.weight(.semibold))
-                    Text(bridge.connected ? "Waiting for first frame..." : "Display not connected")
-                        .foregroundStyle(.secondary)
-                }
-                .foregroundStyle(.white)
-                .allowsHitTesting(false)
+                overlayContent
             }
+
+            if isDropTargeted && !manager.isRunning && !manager.isImporting {
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [8]))
+                    .padding(16)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var overlayContent: some View {
+        if manager.isImporting {
+            VStack(spacing: 12) {
+                ProgressView()
+                    .controlSize(.large)
+                Text(manager.importStatus ?? "Creating Android environment…")
+                    .font(.headline)
+                Text("Extracting image into Application Support/VirtDroid/VMs")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.white)
+            .allowsHitTesting(false)
+        } else if manager.isRunning {
+            VStack(spacing: 8) {
+                Text("VirtDroid")
+                    .font(.largeTitle.weight(.semibold))
+                Text(bridge.connected ? "Waiting for first frame…" : "Starting VM…")
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.white)
+            .allowsHitTesting(false)
+        } else if let vm = manager.selectedVM {
+            VStack(spacing: 14) {
+                Text(vm.name)
+                    .font(.title2.weight(.semibold))
+                    .multilineTextAlignment(.center)
+                Text("\(vm.memoryMB) MB RAM · \(vm.cpus) vCPU · \(vm.settings.resolution) · ADB :\(vm.settings.adbPort)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    Button("Start Android") {
+                        manager.start()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+
+                    Button("Settings…") {
+                        manager.isEditingSettings = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+
+                    Button("Import .zip…") {
+                        manager.importZip()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                }
+                Text("Drop a UTM-VM-*.zip or .utm bundle here to add another environment")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(24)
+            .foregroundStyle(.white)
+        } else {
+            VStack(spacing: 14) {
+                Text("VirtDroid")
+                    .font(.largeTitle.weight(.semibold))
+                Text("Select a UTM-VM-*.zip archive to create an Android environment.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                HStack(spacing: 10) {
+                    Button("Import UTM-VM-*.zip…") {
+                        manager.importZip()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+
+                    Button("Open existing .utm…") {
+                        manager.chooseImage()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                }
+                Text("Or drag and drop a .zip / .utm file onto this window")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(24)
+            .foregroundStyle(.white)
         }
     }
 }

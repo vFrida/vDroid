@@ -82,6 +82,16 @@
   - 停止态通过 `qemu-img info --output=json` 与 `qemu-img snapshot` 支持查看、创建、恢复（仅 Disk 快照）与删除离线磁盘快照，并带失败回滚
   - 右侧分栏新增 `Snapshots` 标签页，支持列表、Live/Disk 标识、恢复/删除确认弹窗、快照执行期间锁定生命周期按钮
   - 已验证：QEMU 11.1.4 完整设备组 QMP `snapshot-save` / `snapshot-load` / `snapshot-delete` 通过；`SnapshotManager` 离线生命周期测试与 `swift build -c release` 通过
+- `UTM-VM-*.zip` 导入与本地环境管理已完成（`VM/VMImporter.swift`、`VM/VMManager.swift`、`UI/ContentView.swift`）：
+  - 移除对 `VIRTDROID_IMAGE` 环境变量的依赖，直接双击/启动 `VirtDroid.app` 即可选择或拖拽 `UTM-VM-*.zip` 自动解压校验并创建到 `~/Library/Application Support/VirtDroid/VMs/`
+  - 兼容标准 `.utm` 打包结构与扁平 `Data/` 结构，自动忽略 `__MACOSX`、重名自动递增后缀、失败清理临时目录，并读取 `config.plist` 内存/CPU 配置
+  - 工具栏提供已创建 Android 环境切换菜单、一键 `Import .zip…` 与 `Reveal VMs Folder`，空态/就绪态画布提供引导按钮与拖拽导入
+  - 运行态 Unix socket 目录改用基于路径哈希的短 ID（`vd-<12hex>`），避免长名称 zip 超出 macOS `sockaddr_un.sun_path` 104 字节上限
+  - 自动修复无头镜像显示参数（`VMImporter.applyDisplayConfigIfNeeded`）：导入 zip 与启动前自动检测 `vda.qcow2` 中 `vendor_boot`（`VNDRBOOT`）命令行，若含 `androidboot.gpu=vkms` / `virtio_gpu.modeset=0` 则在满足 `QCOW_OFLAG_COPIED` 且未压缩的安全条件下原地移除并写入配置的 `virtio_gpu.force_resolution` 与 `androidboot.lcd_density`，确保开箱即出图
+- VM 虚拟配置面板已完成（`UI/VMConfigSheet.swift`、`VM/VMImporter.swift`）：
+  - 导入 `UTM-VM-*.zip` 创建环境时自动弹出 **Create Android VM** 配置面板，已有环境在停止态也可通过工具栏/画布 **Settings** 随时修改
+  - 支持配置：名称、CPU 核数、内存（RAM）、分辨率与 DPI（含手机/平板/桌面预设与自定义）、ADB/Fastboot 转发端口、音频开关
+  - 配置持久化保存在对应 `.utm/virtdroid.json`，修改分辨率/DPI 时同步更新 `vendor_boot` 命令行
 - 待办：音频（D-Bus Audio / 音量静音）、剪贴板、共享目录（virtio-9p）、多显示器
 
 镜像配置要点：
