@@ -34,6 +34,11 @@ struct ContentView: View {
 
             Divider().frame(height: 20)
 
+            Button("Choose .utm…") { manager.chooseImage() }
+                .disabled(manager.isRunning)
+
+            Divider().frame(height: 20)
+
             Text(manager.status)
                 .font(.system(.body, design: .monospaced))
             Text(manager.imagePath)

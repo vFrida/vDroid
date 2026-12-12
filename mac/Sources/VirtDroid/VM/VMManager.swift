@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 
@@ -28,14 +29,50 @@ final class VMManager: ObservableObject {
     private var stateDirectory: URL?
     private var logHandle: FileHandle?
 
+    private static let selectedImageKey = "VirtDroid.selectedImagePath"
+
     func selectDefaultImage() {
+        if let override = ProcessInfo.processInfo.environment["VIRTDROID_IMAGE"], !override.isEmpty {
+            let url = URL(fileURLWithPath: override).standardizedFileURL
+            if FileManager.default.fileExists(atPath: url.path) {
+                applyImage(url)
+                return
+            }
+        }
+        if let saved = UserDefaults.standard.string(forKey: Self.selectedImageKey) {
+            let url = URL(fileURLWithPath: saved).standardizedFileURL
+            if FileManager.default.fileExists(atPath: url.path) {
+                applyImage(url)
+                return
+            }
+        }
         guard let image = Self.findDefaultImage() else {
             imagePath = "No .utm image found"
             return
         }
-        config = VMConfig(name: image.deletingPathExtension().lastPathComponent, image: image)
-        imagePath = image.path
-        appendLog("image: \(image.path)")
+        applyImage(image)
+    }
+
+    func chooseImage() {
+        let panel = NSOpenPanel()
+        panel.title = "Select a UTM virtual machine (.utm)"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.treatsFilePackagesAsDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        applyImage(url.standardizedFileURL)
+    }
+
+    private func applyImage(_ url: URL) {
+        guard url.pathExtension.lowercased() == "utm" else {
+            appendLog("not a .utm bundle: \(url.path)")
+            return
+        }
+        config = VMConfig(name: url.deletingPathExtension().lastPathComponent, image: url)
+        imagePath = url.path
+        UserDefaults.standard.set(url.path, forKey: Self.selectedImageKey)
+        appendLog("image: \(url.path)")
     }
 
     func start() {
@@ -258,11 +295,13 @@ final class VMManager: ObservableObject {
             return URL(fileURLWithPath: override).standardizedFileURL
         }
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let home = FileManager.default.homeDirectoryForCurrentUser
         let candidates = [
             cwd.appendingPathComponent("../EX16"),
             cwd.appendingPathComponent("EX16"),
             cwd.appendingPathComponent("../LOS"),
             cwd.appendingPathComponent("LOS"),
+            home.appendingPathComponent("android-lineage-qemu/EX16"),
         ]
         for directory in candidates {
             guard let entries = try? FileManager.default.contentsOfDirectory(
