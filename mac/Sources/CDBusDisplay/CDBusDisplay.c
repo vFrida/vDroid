@@ -19,6 +19,7 @@ struct VDDbusDisplay {
     void *user_data;
     void *mapped;
     size_t mapped_len;
+    size_t mapped_offset;
     uint32_t width;
     uint32_t height;
     uint32_t stride;
@@ -121,7 +122,8 @@ static GVariant *get_property(GDBusConnection *connection,
 }
 
 static void update_mapping(VDDbusDisplay *display, uint32_t width, uint32_t height,
-                           uint32_t stride, uint32_t format, void *mapped, size_t length)
+                           uint32_t stride, uint32_t format, size_t offset,
+                           void *mapped, size_t length)
 {
     if (display->mapped != NULL) {
         munmap(display->mapped, display->mapped_len);
@@ -130,6 +132,7 @@ static void update_mapping(VDDbusDisplay *display, uint32_t width, uint32_t heig
     }
     display->mapped = mapped;
     display->mapped_len = length;
+    display->mapped_offset = offset;
     display->width = width;
     display->height = height;
     display->stride = stride;
@@ -179,15 +182,16 @@ static void handle_listener_method(GDBusConnection *connection,
             return;
         }
 
-        update_mapping(display, width, height, stride, format, mapped, length);
+        update_mapping(display, width, height, stride, format, offset, mapped, length);
         emit_frame(display, (const uint8_t *)mapped + offset, width, height, stride,
                    format, 0, 0, (int32_t)width, (int32_t)height);
     } else if (g_strcmp0(method_name, "UpdateMap") == 0) {
         gint32 x = 0, y = 0, w = 0, h = 0;
         g_variant_get(parameters, "(iiii)", &x, &y, &w, &h);
         if (display->mapped != NULL) {
-            emit_frame(display, (const uint8_t *)display->mapped, display->width,
-                       display->height, display->stride, display->format, x, y, w, h);
+            emit_frame(display, (const uint8_t *)display->mapped + display->mapped_offset,
+                       display->width, display->height, display->stride,
+                       display->format, x, y, w, h);
         }
     } else if (g_strcmp0(method_name, "Scanout") == 0) {
         guint32 width = 0, height = 0, stride = 0, format = 0;
@@ -195,6 +199,10 @@ static void handle_listener_method(GDBusConnection *connection,
         g_variant_get(parameters, "(uuuu@ay)", &width, &height, &stride, &format, &data);
         gsize data_len = 0;
         const uint8_t *bytes = g_variant_get_fixed_array(data, &data_len, sizeof(uint8_t));
+        display->width = width;
+        display->height = height;
+        display->stride = stride;
+        display->format = format;
         emit_frame(display, bytes, width, height, stride, format, 0, 0,
                    (int32_t)width, (int32_t)height);
         g_variant_unref(data);
@@ -205,7 +213,11 @@ static void handle_listener_method(GDBusConnection *connection,
         g_variant_get(parameters, "(iiiiuu@ay)", &x, &y, &w, &h, &stride, &format, &data);
         gsize data_len = 0;
         const uint8_t *bytes = g_variant_get_fixed_array(data, &data_len, sizeof(uint8_t));
-        emit_frame(display, bytes, (uint32_t)w, (uint32_t)h, stride, format, x, y, w, h);
+        /* The `ay` payload only covers the dirty rect, so report the full
+         * framebuffer size (when known) and let the client apply x/y/w/h. */
+        uint32_t full_width = display->width > 0 ? display->width : (uint32_t)w;
+        uint32_t full_height = display->height > 0 ? display->height : (uint32_t)h;
+        emit_frame(display, bytes, full_width, full_height, stride, format, x, y, w, h);
         g_variant_unref(data);
     } else if (g_strcmp0(method_name, "Disable") == 0) {
         /* nothing to do */
