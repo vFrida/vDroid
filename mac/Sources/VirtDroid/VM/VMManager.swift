@@ -17,6 +17,7 @@ final class VMManager: ObservableObject {
     @Published private(set) var log = ""
     @Published private(set) var imagePath = "Not selected"
     @Published private(set) var qemuPath = ""
+    @Published private(set) var input: InputController?
 
     let display = DisplayBridge()
 
@@ -58,6 +59,7 @@ final class VMManager: ObservableObject {
         qmp?.close()
         qmp = nil
         display.stop()
+        input = nil
 
         if let qemuProcess, qemuProcess.isRunning {
             qemuProcess.terminate()
@@ -77,6 +79,7 @@ final class VMManager: ObservableObject {
         qmp?.close()
         qmp = nil
         display.stop()
+        input = nil
         if let qemuProcess, qemuProcess.isRunning {
             qemuProcess.terminate()
         }
@@ -202,6 +205,8 @@ final class VMManager: ObservableObject {
         try display.start(busAddress: "unix:path=\(busPath)",
                           consolePath: "/org/qemu/Display1/Console_0")
         appendLog("display listener registered")
+
+        input = InputController(client: client)
 
         isRunning = true
         status = "Running"

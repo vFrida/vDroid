@@ -8,7 +8,7 @@ struct ContentView: View {
             toolbar
             Divider()
             HSplitView {
-                DisplayPane(bridge: manager.display)
+                DisplayPane(bridge: manager.display, input: manager.input)
                     .frame(minWidth: 480, minHeight: 640)
                 logPane
                     .frame(minWidth: 280, idealWidth: 360)
@@ -80,12 +80,13 @@ struct ContentView: View {
 
 private struct DisplayPane: View {
     @ObservedObject var bridge: DisplayBridge
+    let input: InputController?
 
     var body: some View {
         ZStack {
             Color.black
             if let image = bridge.image {
-                VMDisplayView(image: image)
+                VMDisplayView(image: image, input: input)
             } else {
                 VStack(spacing: 8) {
                     Text("VirtDroid")
