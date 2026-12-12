@@ -104,7 +104,14 @@
 - 共享目录（virtio-9p）已完成（`VM/VMImporter.swift`、`VM/VMManager.swift`、`UI/VMConfigSheet.swift`）：
   - `VMSettings` 新增 `sharedFolderPath` / `sharedFolderReadOnly`（向后兼容旧 `virtdroid.json`），配置面板支持选择宿主机目录、只读开关与挂载命令提示
   - 启动 QEMU 自动挂载 `-fsdev local,security_model=mapped-xattr` + `-device virtio-9p-pci,mount_tag=hostshare`（Android guest 内核已确认包含 `9p` 文件系统支持）
-- 待办：剪贴板、多显示器
+- 剪贴板已完成（`CDBusDisplay.c`、`VM/ClipboardBridge.swift`、`Input/InputController.swift`）：
+  - QEMU 挂载 `virtio-serial-pci` + `qemu-vdagent`（`clipboard=on`），App 侧实现对称 `org.qemu.Display1.Clipboard`（`Register` / `Unregister` / `Grab` / `Release` / `Request`）并与 `NSPasteboard.general` 双向同步（支持含 `spice-vdagent` 的 guest）
+  - 新增工具栏 Paste 按钮与菜单快捷键 `⌘⇧V`，支持直接将 macOS 剪贴板文本通过 QMP 键入当前聚焦的 Android 输入框（无需 guest 安装 `spice-vdagent` 或 ADB）
+  - 已验证：实机运行 `VM1` 同时成功注册 `display 1`、`audio`、`clipboard` 三个 D-Bus listener，且与快照兼容
+- 多显示器已完成（`CDBusDisplay.c`、`Display/DisplayBridge.swift`、`VM/VMManager.swift`、`UI/VMConfigSheet.swift`、`UI/ContentView.swift`）：
+  - `VMSettings` 与配置面板新增 `Displays`（1–4 屏），多屏时通过 `-device virtio-gpu-pci,max_outputs=N` 导出 `Console_0`..`Console_{N-1}`，并为副屏调用 `org.qemu.Display1.Console.SetUIInfo` 激活 scanout
+  - 工具栏支持 `Side by Side` 并排显示与单屏切换（`Display 1` / `Display 2` …），每屏独立 Metal 渲染
+- Phase 3 全部完成
 
 镜像配置要点：
 
@@ -234,7 +241,7 @@ macos-app/
 | 0 Spike | 私有 dbus + `-display dbus` + gdbus 枚举 + C/GDBus listener 验证 ScanoutMap、FD、帧率 | ✅ 已拿到 720x1280 首帧并渲染锁屏 | 完成 |
 | 1 MVP | Swift App 骨架、QMP、启动/停止/状态、D-Bus 显示、键盘鼠标、Metal 渲染 | 单窗口可显示 Android 并流畅操作 | 完成 |
 | 2 体验 | 全屏、缩放、串口、日志分栏 | 流畅度达标、可调试 | 完成 |
-| 3 完善 | 音频、剪贴板、快照、共享目录、多显示器 | 功能完整 | 进行中（快照/导入配置/鼠标触控板/D-Bus 音频/共享目录已完成） |
+| 3 完善 | 音频、剪贴板、快照、共享目录、多显示器 | 功能完整 | 完成 |
 | 4 发布 | 正式签名、公证、DMG、自动更新 | 可分发安装 | 进行中（.app 组装/dylib 打包/ad-hoc 签名已完成） |
 
 ## 8. 风险与应对

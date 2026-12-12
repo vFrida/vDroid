@@ -13,7 +13,8 @@ struct DisplayFrame {
     let dirty: CGRect
 }
 
-final class DisplayBridge: ObservableObject {
+final class DisplayBridge: ObservableObject, Identifiable {
+    let id = UUID()
     @Published private(set) var width: Int = 0
     @Published private(set) var height: Int = 0
     @Published private(set) var connected = false
@@ -75,6 +76,20 @@ final class DisplayBridge: ObservableObject {
         connected = true
     }
 
+    func setUIInfo(width: Int, height: Int) throws {
+        guard let handle else { return }
+        var errorMessage: UnsafeMutablePointer<CChar>?
+        let ok = vd_dbus_display_set_ui_info(handle, UInt32(max(0, width)), UInt32(max(0, height)), &errorMessage)
+        if ok == 0 {
+            let message = errorMessage.map { String(cString: $0) } ?? "SetUIInfo failed"
+            if let errorMessage {
+                vd_dbus_display_free_error(errorMessage)
+            }
+            throw NSError(domain: "VirtDroid.Display", code: 5,
+                          userInfo: [NSLocalizedDescriptionKey: message])
+        }
+    }
+
     func stop() {
         if let handle {
             vd_dbus_display_stop(handle)
@@ -93,15 +108,16 @@ final class DisplayBridge: ObservableObject {
     }
 
     /// Latest frame plus the dirty region accumulated since the last call.
-    /// Returns nil when no new update has arrived.
-    func takeFrame() -> DisplayFrame? {
+    /// Returns nil when no new update has arrived (unless `forceFull` is true).
+    func takeFrame(forceFull: Bool = false) -> DisplayFrame? {
         lock.lock()
         defer { lock.unlock() }
-        guard let buffer, generation != deliveredGeneration else { return nil }
+        guard let buffer else { return nil }
+        guard forceFull || generation != deliveredGeneration else { return nil }
 
         deliveredGeneration = generation
-        let dirty = pendingDirty
-            ?? CGRect(x: 0, y: 0, width: buffer.width, height: buffer.height)
+        let full = CGRect(x: 0, y: 0, width: buffer.width, height: buffer.height)
+        let dirty = forceFull ? full : (pendingDirty ?? full)
         pendingDirty = nil
         return DisplayFrame(data: buffer.data, width: buffer.width,
                             height: buffer.height, stride: buffer.stride,

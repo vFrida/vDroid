@@ -10,6 +10,7 @@ struct VMDisplayView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: DisplayMTKView, context: Context) {
+        nsView.setBridge(bridge)
         nsView.input = input
         nsView.apply(scaleMode: options.scaleMode, zoom: options.zoom)
     }

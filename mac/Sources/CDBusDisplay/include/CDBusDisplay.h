@@ -28,6 +28,11 @@ VDDbusDisplay *vd_dbus_display_start(const char *bus_address,
 
 void vd_dbus_display_stop(VDDbusDisplay *display);
 
+int vd_dbus_display_set_ui_info(VDDbusDisplay *display,
+                                uint32_t width,
+                                uint32_t height,
+                                char **error_message);
+
 void vd_dbus_display_free_error(char *message);
 
 typedef struct VDDbusAudio VDDbusAudio;
@@ -71,6 +76,23 @@ VDDbusAudio *vd_dbus_audio_start(const char *bus_address,
                                  char **error_message);
 
 void vd_dbus_audio_stop(VDDbusAudio *audio);
+
+typedef struct VDDbusClipboard VDDbusClipboard;
+
+typedef void (*VDClipboardGuestTextCallback)(void *user_data,
+                                             const char *utf8_text,
+                                             uint32_t length);
+
+VDDbusClipboard *vd_dbus_clipboard_start(const char *bus_address,
+                                         VDClipboardGuestTextCallback on_guest_text,
+                                         void *user_data,
+                                         char **error_message);
+
+void vd_dbus_clipboard_set_host_text(VDDbusClipboard *clipboard,
+                                     const char *utf8_text,
+                                     uint32_t length);
+
+void vd_dbus_clipboard_stop(VDDbusClipboard *clipboard);
 
 #ifdef __cplusplus
 }

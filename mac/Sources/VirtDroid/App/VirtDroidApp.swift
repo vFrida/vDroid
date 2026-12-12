@@ -41,6 +41,13 @@ struct VirtDroidApp: App {
                     DisplayViewOptions.shared.zoomOut()
                 }
                 .keyboardShortcut("-", modifiers: .command)
+
+                Divider()
+
+                Button("Paste Clipboard to Android") {
+                    NotificationCenter.default.post(name: .virtDroidPasteClipboard, object: nil)
+                }
+                .keyboardShortcut("v", modifiers: [.command, .shift])
             }
         }
     }

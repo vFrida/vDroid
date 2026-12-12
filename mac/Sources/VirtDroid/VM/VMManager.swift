@@ -3,6 +3,15 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum DisplayLayout: Equatable, Hashable {
+    case single(Int)
+    case sideBySide
+}
+
+extension Notification.Name {
+    static let virtDroidPasteClipboard = Notification.Name("VirtDroid.pasteClipboard")
+}
+
 struct PendingZipImport: Identifiable {
     let id = UUID()
     let zipURL: URL
@@ -17,6 +26,7 @@ struct VMConfig {
     var cpus: Int = 4
     var resolution: String = VMSettings.defaultResolution
     var lcdDensity: Int = VMSettings.defaultDensity
+    var displayCount: Int = 1
     var adbPort: Int = 5556
     var fastbootPort: Int = 5557
     var audioEnabled: Bool = true
@@ -40,8 +50,20 @@ final class VMManager: ObservableObject {
     @Published private(set) var qemuPath = ""
     @Published private(set) var input: InputController?
 
-    let display = DisplayBridge()
+    @Published private(set) var displays: [DisplayBridge] = [DisplayBridge()]
+    @Published var displayLayout: DisplayLayout = .single(0)
+
+    var display: DisplayBridge {
+        switch displayLayout {
+        case .single(let idx) where idx >= 0 && idx < displays.count:
+            return displays[idx]
+        default:
+            return displays[0]
+        }
+    }
+
     let audio = AudioBridge()
+    let clipboard = ClipboardBridge()
     let serial = SerialConsole()
     let snapshots = SnapshotManager()
 
@@ -60,6 +82,18 @@ final class VMManager: ObservableObject {
         }
         snapshots.onLog = { [weak self] message in
             self?.appendLog(message)
+        }
+        clipboard.onLog = { [weak self] message in
+            self?.appendLog(message)
+        }
+        NotificationCenter.default.addObserver(
+            forName: .virtDroidPasteClipboard,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.pasteClipboard()
+            }
         }
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -121,6 +155,7 @@ final class VMManager: ObservableObject {
             cpus: entry.settings.cpus,
             resolution: entry.settings.resolution,
             lcdDensity: entry.settings.lcdDensity,
+            displayCount: entry.settings.displayCount,
             adbPort: entry.settings.adbPort,
             fastbootPort: entry.settings.fastbootPort,
             audioEnabled: entry.settings.audioEnabled,
@@ -264,8 +299,13 @@ final class VMManager: ObservableObject {
         qmp?.close()
         qmp = nil
         snapshots.configure(imageURL: config?.image, qmp: nil, snapshotDevices: [])
+        clipboard.stop()
         audio.stop()
-        display.stop()
+        for bridge in displays {
+            bridge.stop()
+        }
+        displays = [DisplayBridge()]
+        displayLayout = .single(0)
         serial.stop()
         input = nil
 
@@ -288,8 +328,13 @@ final class VMManager: ObservableObject {
         qmp?.close()
         qmp = nil
         snapshots.configure(imageURL: config?.image, qmp: nil, snapshotDevices: [])
+        clipboard.stop()
         audio.stop()
-        display.stop()
+        for bridge in displays {
+            bridge.stop()
+        }
+        displays = [DisplayBridge()]
+        displayLayout = .single(0)
         serial.stop()
         input = nil
         if let qemuProcess, qemuProcess.isRunning {
@@ -311,6 +356,11 @@ final class VMManager: ObservableObject {
         } catch {
             appendLog("reset failed: \(error.localizedDescription)")
         }
+    }
+
+    func pasteClipboard() {
+        guard isRunning else { return }
+        clipboard.pasteHostClipboard(into: input)
     }
 
     func saveScreenshot() {
@@ -405,6 +455,11 @@ final class VMManager: ObservableObject {
         let qemu = Process()
         qemu.executableURL = URL(fileURLWithPath: Self.qemuBinaryPath())
         qemu.currentDirectoryURL = dataDirectory
+        let displayCount = max(1, min(4, config.displayCount))
+        let gpuDevice = displayCount > 1
+            ? "virtio-gpu-pci,max_outputs=\(displayCount)"
+            : "virtio-gpu-pci"
+
         var qemuArgs = [
             "-machine", "virt",
             "-accel", "hvf",
@@ -423,7 +478,10 @@ final class VMManager: ObservableObject {
             "-device", "usb-tablet,bus=usb-bus.0",
             "-device", "usb-kbd,bus=usb-bus.0",
             "-device", "virtio-rng-pci",
-            "-device", "virtio-gpu-pci",
+            "-device", gpuDevice,
+            "-device", "virtio-serial-pci",
+            "-chardev", "qemu-vdagent,id=ch1,name=vdagent,clipboard=on",
+            "-device", "virtserialport,chardev=ch1,name=com.redhat.spice.0",
         ]
         if config.audioEnabled {
             qemuArgs.append(contentsOf: [
@@ -482,17 +540,42 @@ final class VMManager: ObservableObject {
                             snapshotDevices: snapshotDevices, vmstateNode: "vda-node")
         snapshots.refresh()
 
-        try display.start(busAddress: "unix:path=\(busPath)",
-                          consolePath: "/org/qemu/Display1/Console_0")
-        appendLog("display listener registered")
+        let busAddress = "unix:path=\(busPath)"
+        let bridges = (0..<displayCount).map { _ in DisplayBridge() }
+        displays = bridges
+        displayLayout = displayCount > 1 ? .sideBySide : .single(0)
+
+        try bridges[0].start(busAddress: busAddress, consolePath: "/org/qemu/Display1/Console_0")
+        appendLog("display 1 listener registered (Console_0)")
+
+        let (resW, resH) = Self.parseResolution(config.resolution)
+        if displayCount > 1 {
+            for idx in 1..<displayCount {
+                let path = "/org/qemu/Display1/Console_\(idx)"
+                do {
+                    try bridges[idx].start(busAddress: busAddress, consolePath: path)
+                    try? bridges[idx].setUIInfo(width: resW, height: resH)
+                    appendLog("display \(idx + 1) listener registered (Console_\(idx))")
+                } catch {
+                    appendLog("display \(idx + 1) listener failed: \(error.localizedDescription)")
+                }
+            }
+        }
 
         if config.audioEnabled {
             do {
-                try audio.start(busAddress: "unix:path=\(busPath)")
+                try audio.start(busAddress: busAddress)
                 appendLog("audio listener registered")
             } catch {
                 appendLog("audio listener failed: \(error.localizedDescription)")
             }
+        }
+
+        do {
+            try clipboard.start(busAddress: busAddress)
+            appendLog("clipboard listener registered")
+        } catch {
+            appendLog("clipboard listener failed: \(error.localizedDescription)")
         }
 
         input = InputController(client: client)
@@ -548,6 +631,14 @@ final class VMManager: ObservableObject {
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         return formatter
     }()
+
+    private static func parseResolution(_ value: String) -> (Int, Int) {
+        let parts = value.lowercased().split(separator: "x")
+        if parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]), w > 0, h > 0 {
+            return (w, h)
+        }
+        return (720, 1280)
+    }
 
     private static func qemuBinaryPath() -> String {
         for path in ["/opt/homebrew/bin/qemu-system-aarch64", "/usr/local/bin/qemu-system-aarch64"] {

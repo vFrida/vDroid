@@ -13,6 +13,7 @@ struct VDDbusDisplay {
     GThread *thread;
     GDBusConnection *bus;
     GDBusConnection *peer;
+    gchar *console_path;
     guint listener_reg;
     guint map_reg;
     VDFrameCallback callback;
@@ -245,6 +246,7 @@ VDDbusDisplay *vd_dbus_display_start(const char *bus_address,
     VDDbusDisplay *display = g_new0(VDDbusDisplay, 1);
     display->callback = callback;
     display->user_data = user_data;
+    display->console_path = g_strdup(console_path);
     display->context = g_main_context_new();
     g_main_context_push_thread_default(display->context);
 
@@ -388,7 +390,44 @@ void vd_dbus_display_stop(VDDbusDisplay *display)
         g_main_context_unref(display->context);
         display->context = NULL;
     }
+    g_free(display->console_path);
+    display->console_path = NULL;
     g_free(display);
+}
+
+int vd_dbus_display_set_ui_info(VDDbusDisplay *display,
+                                uint32_t width,
+                                uint32_t height,
+                                char **error_message)
+{
+    if (display == NULL || display->bus == NULL || display->console_path == NULL) {
+        set_error(error_message, "display not connected");
+        return 0;
+    }
+    GError *error = NULL;
+    /* SetUIInfo(q width_mm, q height_mm, i xoff, i yoff, u width, u height) */
+    guint16 width_mm = (guint16)(width > 0 ? (width * 254 / 3200) : 0);
+    guint16 height_mm = (guint16)(height > 0 ? (height * 254 / 3200) : 0);
+    GVariant *result = g_dbus_connection_call_sync(
+        display->bus,
+        "org.qemu",
+        display->console_path,
+        "org.qemu.Display1.Console",
+        "SetUIInfo",
+        g_variant_new("(qqiiuu)", width_mm, height_mm, (gint32)0, (gint32)0,
+                      (guint32)width, (guint32)height),
+        G_VARIANT_TYPE("()"),
+        G_DBUS_CALL_FLAGS_NONE,
+        2000,
+        NULL,
+        &error);
+    if (result == NULL) {
+        set_error(error_message, error != NULL ? error->message : "SetUIInfo failed");
+        g_clear_error(&error);
+        return 0;
+    }
+    g_variant_unref(result);
+    return 1;
 }
 
 void vd_dbus_display_free_error(char *message)
@@ -674,4 +713,388 @@ void vd_dbus_audio_stop(VDDbusAudio *audio)
         audio->context = NULL;
     }
     g_free(audio);
+}
+
+/* MARK: - D-Bus Clipboard (org.qemu.Display1.Clipboard) */
+
+struct VDDbusClipboard {
+    GMainContext *context;
+    GMainLoop *loop;
+    GThread *thread;
+    GDBusConnection *bus;
+    guint object_reg;
+    GMutex lock;
+    gchar *host_text;
+    gsize host_len;
+    guint32 serial;
+    gboolean registered;
+    VDClipboardGuestTextCallback on_guest_text;
+    void *user_data;
+};
+
+static const char *clipboard_xml =
+    "<node>"
+    " <interface name='org.qemu.Display1.Clipboard'>"
+    "  <method name='Register'/>"
+    "  <method name='Unregister'/>"
+    "  <method name='Grab'>"
+    "   <arg type='u' name='selection' direction='in'/>"
+    "   <arg type='u' name='serial' direction='in'/>"
+    "   <arg type='as' name='mimes' direction='in'/>"
+    "  </method>"
+    "  <method name='Release'>"
+    "   <arg type='u' name='selection' direction='in'/>"
+    "  </method>"
+    "  <method name='Request'>"
+    "   <arg type='u' name='selection' direction='in'/>"
+    "   <arg type='as' name='mimes' direction='in'/>"
+    "   <arg type='s' name='reply_mime' direction='out'/>"
+    "   <arg type='ay' name='data' direction='out'/>"
+    "  </method>"
+    " </interface>"
+    "</node>";
+
+static void clipboard_request_finished(GObject *source_object,
+                                       GAsyncResult *res,
+                                       gpointer user_data)
+{
+    VDDbusClipboard *cb = user_data;
+    GError *error = NULL;
+    GVariant *result = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source_object), res, &error);
+    if (result == NULL) {
+        g_clear_error(&error);
+        return;
+    }
+    const gchar *mime = NULL;
+    GVariant *data = NULL;
+    g_variant_get(result, "(&s@ay)", &mime, &data);
+    if (data != NULL && cb->on_guest_text != NULL) {
+        gsize len = 0;
+        const char *bytes = g_variant_get_fixed_array(data, &len, sizeof(uint8_t));
+        if (bytes != NULL && len > 0) {
+            cb->on_guest_text(cb->user_data, bytes, (uint32_t)len);
+        }
+    }
+    if (data != NULL) {
+        g_variant_unref(data);
+    }
+    g_variant_unref(result);
+}
+
+static void handle_clipboard_method(GDBusConnection *connection,
+                                    const gchar *sender,
+                                    const gchar *object_path,
+                                    const gchar *interface_name,
+                                    const gchar *method_name,
+                                    GVariant *parameters,
+                                    GDBusMethodInvocation *invocation,
+                                    gpointer user_data)
+{
+    (void)connection;
+    (void)sender;
+    (void)object_path;
+    (void)interface_name;
+
+    VDDbusClipboard *cb = user_data;
+
+    if (g_strcmp0(method_name, "Grab") == 0) {
+        guint32 selection = 0, serial = 0;
+        gchar **mimes = NULL;
+        g_variant_get(parameters, "(uu^as)", &selection, &serial, &mimes);
+        g_mutex_lock(&cb->lock);
+        if (serial > cb->serial) {
+            cb->serial = serial;
+        }
+        g_mutex_unlock(&cb->lock);
+
+        gboolean has_text = FALSE;
+        if (selection == 0 && mimes != NULL) {
+            for (gsize i = 0; mimes[i] != NULL; i++) {
+                if (g_strcmp0(mimes[i], "text/plain;charset=utf-8") == 0 ||
+                    g_strcmp0(mimes[i], "text/plain") == 0) {
+                    has_text = TRUE;
+                    break;
+                }
+            }
+        }
+        g_strfreev(mimes);
+        g_dbus_method_invocation_return_value(invocation, NULL);
+
+        if (has_text && cb->bus != NULL) {
+            const gchar *want[] = {"text/plain;charset=utf-8", "text/plain", NULL};
+            g_dbus_connection_call(
+                cb->bus,
+                "org.qemu",
+                "/org/qemu/Display1/Clipboard",
+                "org.qemu.Display1.Clipboard",
+                "Request",
+                g_variant_new("(u^as)", (guint32)0, want),
+                G_VARIANT_TYPE("(say)"),
+                G_DBUS_CALL_FLAGS_NONE,
+                2000,
+                NULL,
+                clipboard_request_finished,
+                cb);
+        }
+        return;
+    } else if (g_strcmp0(method_name, "Request") == 0) {
+        guint32 selection = 0;
+        gchar **mimes = NULL;
+        g_variant_get(parameters, "(u^as)", &selection, &mimes);
+        g_strfreev(mimes);
+
+        g_mutex_lock(&cb->lock);
+        if (selection == 0 && cb->host_text != NULL && cb->host_len > 0) {
+            GVariant *bytes = g_variant_new_fixed_array(
+                G_VARIANT_TYPE_BYTE, cb->host_text, cb->host_len, sizeof(uint8_t));
+            g_mutex_unlock(&cb->lock);
+            g_dbus_method_invocation_return_value(
+                invocation,
+                g_variant_new("(s@ay)", "text/plain;charset=utf-8", bytes));
+            return;
+        }
+        g_mutex_unlock(&cb->lock);
+        g_dbus_method_invocation_return_error(
+            invocation, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "clipboard empty");
+        return;
+    } else if (g_strcmp0(method_name, "Release") == 0 ||
+               g_strcmp0(method_name, "Register") == 0 ||
+               g_strcmp0(method_name, "Unregister") == 0) {
+        g_dbus_method_invocation_return_value(invocation, NULL);
+        return;
+    }
+
+    g_dbus_method_invocation_return_value(invocation, NULL);
+}
+
+static gboolean clipboard_send_grab_idle(gpointer user_data)
+{
+    VDDbusClipboard *cb = user_data;
+    if (cb->bus == NULL) {
+        return G_SOURCE_REMOVE;
+    }
+    g_mutex_lock(&cb->lock);
+    if (!cb->registered) {
+        g_mutex_unlock(&cb->lock);
+        return G_SOURCE_REMOVE;
+    }
+    cb->serial += 1;
+    guint32 serial = cb->serial;
+    gboolean has_text = (cb->host_text != NULL && cb->host_len > 0);
+    g_mutex_unlock(&cb->lock);
+
+    if (has_text) {
+        const gchar *mimes[] = {"text/plain;charset=utf-8", "text/plain", NULL};
+        g_dbus_connection_call(
+            cb->bus,
+            "org.qemu",
+            "/org/qemu/Display1/Clipboard",
+            "org.qemu.Display1.Clipboard",
+            "Grab",
+            g_variant_new("(uu^as)", (guint32)0, serial, mimes),
+            G_VARIANT_TYPE("()"),
+            G_DBUS_CALL_FLAGS_NONE,
+            1000,
+            NULL,
+            NULL,
+            NULL);
+    } else {
+        g_dbus_connection_call(
+            cb->bus,
+            "org.qemu",
+            "/org/qemu/Display1/Clipboard",
+            "org.qemu.Display1.Clipboard",
+            "Release",
+            g_variant_new("(u)", (guint32)0),
+            G_VARIANT_TYPE("()"),
+            G_DBUS_CALL_FLAGS_NONE,
+            1000,
+            NULL,
+            NULL,
+            NULL);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer clipboard_thread(gpointer user_data)
+{
+    VDDbusClipboard *cb = user_data;
+    g_main_context_push_thread_default(cb->context);
+    g_main_loop_run(cb->loop);
+    g_main_context_pop_thread_default(cb->context);
+    return NULL;
+}
+
+static void clipboard_register_finished(GObject *source_object,
+                                        GAsyncResult *res,
+                                        gpointer user_data)
+{
+    VDDbusClipboard *cb = user_data;
+    GError *error = NULL;
+    GVariant *result = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source_object), res, &error);
+    if (result == NULL) {
+        g_clear_error(&error);
+        return;
+    }
+    g_variant_unref(result);
+    g_mutex_lock(&cb->lock);
+    cb->registered = TRUE;
+    gboolean has_text = (cb->host_text != NULL && cb->host_len > 0);
+    g_mutex_unlock(&cb->lock);
+    if (has_text) {
+        clipboard_send_grab_idle(cb);
+    }
+}
+
+static gboolean clipboard_register_idle(gpointer user_data)
+{
+    VDDbusClipboard *cb = user_data;
+    if (cb->bus == NULL) {
+        return G_SOURCE_REMOVE;
+    }
+    g_dbus_connection_call(
+        cb->bus,
+        "org.qemu",
+        "/org/qemu/Display1/Clipboard",
+        "org.qemu.Display1.Clipboard",
+        "Register",
+        NULL,
+        G_VARIANT_TYPE("()"),
+        G_DBUS_CALL_FLAGS_NONE,
+        5000,
+        NULL,
+        clipboard_register_finished,
+        cb);
+    return G_SOURCE_REMOVE;
+}
+
+VDDbusClipboard *vd_dbus_clipboard_start(const char *bus_address,
+                                         VDClipboardGuestTextCallback on_guest_text,
+                                         void *user_data,
+                                         char **error_message)
+{
+    GError *error = NULL;
+    VDDbusClipboard *cb = g_new0(VDDbusClipboard, 1);
+    g_mutex_init(&cb->lock);
+    cb->on_guest_text = on_guest_text;
+    cb->user_data = user_data;
+    cb->context = g_main_context_new();
+    g_main_context_push_thread_default(cb->context);
+
+    cb->bus = g_dbus_connection_new_for_address_sync(
+        bus_address,
+        G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+            G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
+        NULL, NULL, &error);
+    if (cb->bus == NULL) {
+        set_error(error_message, error->message);
+        g_clear_error(&error);
+        g_main_context_pop_thread_default(cb->context);
+        vd_dbus_clipboard_stop(cb);
+        return NULL;
+    }
+
+    GDBusNodeInfo *node = g_dbus_node_info_new_for_xml(clipboard_xml, &error);
+    if (node == NULL) {
+        set_error(error_message, error->message);
+        g_clear_error(&error);
+        g_main_context_pop_thread_default(cb->context);
+        vd_dbus_clipboard_stop(cb);
+        return NULL;
+    }
+
+    GDBusInterfaceVTable vtable = {0};
+    vtable.method_call = handle_clipboard_method;
+    cb->object_reg = g_dbus_connection_register_object(
+        cb->bus, "/org/qemu/Display1/Clipboard", node->interfaces[0],
+        &vtable, cb, NULL, &error);
+    g_dbus_node_info_unref(node);
+    if (cb->object_reg == 0) {
+        set_error(error_message, error->message);
+        g_clear_error(&error);
+        g_main_context_pop_thread_default(cb->context);
+        vd_dbus_clipboard_stop(cb);
+        return NULL;
+    }
+
+    /* Start the GLib main loop BEFORE calling Register() because QEMU calls
+     * back into our /org/qemu/Display1/Clipboard object while processing it. */
+    cb->loop = g_main_loop_new(cb->context, FALSE);
+    GSource *reg_source = g_idle_source_new();
+    g_source_set_callback(reg_source, clipboard_register_idle, cb, NULL);
+    g_source_attach(reg_source, cb->context);
+    g_source_unref(reg_source);
+
+    cb->thread = g_thread_new("virtdroid-clipboard", clipboard_thread, cb);
+
+    g_main_context_pop_thread_default(cb->context);
+    return cb;
+}
+
+void vd_dbus_clipboard_set_host_text(VDDbusClipboard *cb,
+                                     const char *utf8_text,
+                                     uint32_t length)
+{
+    if (cb == NULL || cb->context == NULL) {
+        return;
+    }
+    g_mutex_lock(&cb->lock);
+    g_free(cb->host_text);
+    if (utf8_text != NULL && length > 0) {
+        cb->host_text = g_memdup2(utf8_text, length);
+        cb->host_len = length;
+    } else {
+        cb->host_text = NULL;
+        cb->host_len = 0;
+    }
+    g_mutex_unlock(&cb->lock);
+
+    GSource *source = g_idle_source_new();
+    g_source_set_callback(source, clipboard_send_grab_idle, cb, NULL);
+    g_source_attach(source, cb->context);
+    g_source_unref(source);
+}
+
+void vd_dbus_clipboard_stop(VDDbusClipboard *cb)
+{
+    if (cb == NULL) {
+        return;
+    }
+    if (cb->loop != NULL) {
+        g_main_loop_quit(cb->loop);
+    }
+    if (cb->thread != NULL) {
+        g_thread_join(cb->thread);
+        cb->thread = NULL;
+    }
+    if (cb->bus != NULL) {
+        if (cb->object_reg != 0) {
+            GVariant *res = g_dbus_connection_call_sync(
+                cb->bus, "org.qemu", "/org/qemu/Display1/Clipboard",
+                "org.qemu.Display1.Clipboard", "Unregister", NULL,
+                G_VARIANT_TYPE("()"), G_DBUS_CALL_FLAGS_NONE, 500, NULL, NULL);
+            if (res != NULL) {
+                g_variant_unref(res);
+            }
+            g_dbus_connection_unregister_object(cb->bus, cb->object_reg);
+            cb->object_reg = 0;
+        }
+        g_object_unref(cb->bus);
+        cb->bus = NULL;
+    }
+    if (cb->loop != NULL) {
+        g_main_loop_unref(cb->loop);
+        cb->loop = NULL;
+    }
+    if (cb->context != NULL) {
+        g_main_context_unref(cb->context);
+        cb->context = NULL;
+    }
+    g_mutex_lock(&cb->lock);
+    g_free(cb->host_text);
+    cb->host_text = NULL;
+    cb->host_len = 0;
+    g_mutex_unlock(&cb->lock);
+    g_mutex_clear(&cb->lock);
+    g_free(cb);
 }

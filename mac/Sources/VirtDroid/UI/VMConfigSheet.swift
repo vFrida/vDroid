@@ -64,6 +64,7 @@ struct VMConfigSheet: View {
     @State private var displayWidth: Int
     @State private var displayHeight: Int
     @State private var lcdDensity: Int
+    @State private var displayCount: Int
     @State private var adbPort: Int
     @State private var fastbootPort: Int
     @State private var audioEnabled: Bool
@@ -104,6 +105,7 @@ struct VMConfigSheet: View {
         _displayWidth = State(initialValue: parsed.width)
         _displayHeight = State(initialValue: parsed.height)
         _lcdDensity = State(initialValue: initialSettings.lcdDensity > 0 ? initialSettings.lcdDensity : VMSettings.defaultDensity)
+        _displayCount = State(initialValue: max(1, min(4, initialSettings.displayCount)))
         _adbPort = State(initialValue: initialSettings.adbPort)
         _fastbootPort = State(initialValue: initialSettings.fastbootPort)
         _audioEnabled = State(initialValue: initialSettings.audioEnabled)
@@ -200,6 +202,13 @@ struct VMConfigSheet: View {
                             .frame(width: 64)
                             .onChange(of: lcdDensity) { _, _ in syncPresetSelection() }
                     }
+
+                    Stepper(value: $displayCount, in: 1...4) {
+                        LabeledContent("Displays") {
+                            Text("\(displayCount)")
+                                .monospacedDigit()
+                        }
+                    }
                 }
 
                 Section("Network & Audio") {
@@ -272,6 +281,7 @@ struct VMConfigSheet: View {
                         memoryMB: memoryMB,
                         resolution: "\(displayWidth)x\(displayHeight)",
                         lcdDensity: lcdDensity,
+                        displayCount: displayCount,
                         adbPort: adbPort,
                         fastbootPort: fastbootPort,
                         audioEnabled: audioEnabled,
@@ -287,7 +297,7 @@ struct VMConfigSheet: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
         }
-        .frame(width: 520, height: 570)
+        .frame(width: 520, height: 610)
     }
 
     private func chooseSharedFolder() {

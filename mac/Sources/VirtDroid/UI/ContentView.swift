@@ -22,10 +22,8 @@ struct ContentView: View {
             }
             Divider()
             HSplitView {
-                DisplayPane(
+                MultiDisplayPane(
                     manager: manager,
-                    bridge: manager.display,
-                    input: manager.input,
                     options: viewOptions,
                     isDropTargeted: isDropTargeted
                 )
@@ -250,6 +248,15 @@ private struct VMToolbar: View {
                 .disabled(!manager.isRunning)
 
             Button {
+                manager.pasteClipboard()
+            } label: {
+                Image(systemName: "doc.on.clipboard")
+                    .frame(width: 16)
+            }
+            .disabled(!manager.isRunning)
+            .help("Paste macOS clipboard into focused Android field (⌘⇧V)")
+
+            Button {
                 showAudioPopover.toggle()
             } label: {
                 Image(systemName: speakerIcon)
@@ -277,6 +284,35 @@ private struct VMToolbar: View {
                         .frame(width: 34, alignment: .trailing)
                 }
                 .padding(12)
+            }
+
+            if manager.displays.count > 1 {
+                Menu {
+                    Button {
+                        manager.displayLayout = .sideBySide
+                    } label: {
+                        if manager.displayLayout == .sideBySide {
+                            Label("Side by Side", systemImage: "checkmark")
+                        } else {
+                            Text("Side by Side")
+                        }
+                    }
+                    Divider()
+                    ForEach(0..<manager.displays.count, id: \.self) { idx in
+                        Button {
+                            manager.displayLayout = .single(idx)
+                        } label: {
+                            if manager.displayLayout == .single(idx) {
+                                Label("Display \(idx + 1)", systemImage: "checkmark")
+                            } else {
+                                Text("Display \(idx + 1)")
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "rectangle.split.2x1")
+                }
+                .help("Switch display layout")
             }
 
             Menu("View") {
@@ -323,6 +359,72 @@ private struct DisplayStatus: View {
     }
 }
 
+private struct MultiDisplayPane: View {
+    @ObservedObject var manager: VMManager
+    @ObservedObject var options: DisplayViewOptions
+    let isDropTargeted: Bool
+
+    var body: some View {
+        if manager.isRunning, manager.displays.count > 1, manager.displayLayout == .sideBySide {
+            HStack(spacing: 2) {
+                ForEach(Array(manager.displays.enumerated()), id: \.offset) { idx, bridge in
+                    ZStack(alignment: .topLeading) {
+                        SingleDisplayCanvas(
+                            bridge: bridge,
+                            input: idx == 0 ? manager.input : nil,
+                            options: options,
+                            displayIndex: idx
+                        )
+                        Text("Display \(idx + 1)")
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.65), in: Capsule())
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(8)
+                            .allowsHitTesting(false)
+                    }
+                }
+            }
+            .background(Color(nsColor: .separatorColor))
+        } else {
+            DisplayPane(
+                manager: manager,
+                bridge: manager.display,
+                input: manager.input,
+                options: options,
+                isDropTargeted: isDropTargeted
+            )
+        }
+    }
+}
+
+private struct SingleDisplayCanvas: View {
+    @ObservedObject var bridge: DisplayBridge
+    let input: InputController?
+    @ObservedObject var options: DisplayViewOptions
+    let displayIndex: Int
+
+    var body: some View {
+        ZStack {
+            Color.black
+            VMDisplayView(bridge: bridge, input: input, options: options)
+                .id(bridge.id)
+            if bridge.width == 0 {
+                VStack(spacing: 6) {
+                    Text("Display \(displayIndex + 1)")
+                        .font(.headline)
+                    Text(bridge.connected ? "Waiting for scanout…" : "Not connected")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .foregroundStyle(.white)
+                .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
 private struct DisplayPane: View {
     @ObservedObject var manager: VMManager
     @ObservedObject var bridge: DisplayBridge
@@ -334,6 +436,7 @@ private struct DisplayPane: View {
         ZStack {
             Color.black
             VMDisplayView(bridge: bridge, input: input, options: options)
+                .id(bridge.id)
 
             if bridge.width == 0 {
                 overlayContent
@@ -376,7 +479,7 @@ private struct DisplayPane: View {
                 Text(vm.name)
                     .font(.title2.weight(.semibold))
                     .multilineTextAlignment(.center)
-                Text("\(vm.memoryMB) MB RAM · \(vm.cpus) vCPU · \(vm.settings.resolution) · ADB :\(vm.settings.adbPort)")
+                Text("\(vm.memoryMB) MB RAM · \(vm.cpus) vCPU · \(vm.settings.resolution)\(vm.settings.displayCount > 1 ? " ×\(vm.settings.displayCount)" : "") · ADB :\(vm.settings.adbPort)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 HStack(spacing: 10) {

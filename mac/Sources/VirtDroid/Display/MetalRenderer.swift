@@ -4,7 +4,7 @@ import MetalKit
 /// Metal-backed guest display. Uploads only the dirty region supplied by
 /// `DisplayBridge` into a shared texture and presents it aspect-fit.
 final class DisplayMTKView: MTKView, MTKViewDelegate {
-    private let bridge: DisplayBridge
+    private var bridge: DisplayBridge
     var input: InputController?
 
     private var commandQueue: MTLCommandQueue?
@@ -32,6 +32,7 @@ final class DisplayMTKView: MTKView, MTKViewDelegate {
         bridge.onFrameUpdated = { [weak self] in
             self?.needsDisplay = true
         }
+        needsDisplay = true
     }
 
     @available(*, unavailable)
@@ -41,6 +42,17 @@ final class DisplayMTKView: MTKView, MTKViewDelegate {
 
     func detach() {
         bridge.onFrameUpdated = nil
+    }
+
+    func setBridge(_ newBridge: DisplayBridge) {
+        guard newBridge !== bridge else { return }
+        bridge.onFrameUpdated = nil
+        bridge = newBridge
+        texture = nil
+        bridge.onFrameUpdated = { [weak self] in
+            self?.needsDisplay = true
+        }
+        needsDisplay = true
     }
 
     func apply(scaleMode: DisplayScaleMode, zoom: CGFloat) {
@@ -87,7 +99,7 @@ final class DisplayMTKView: MTKView, MTKViewDelegate {
 
         pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
 
-        if let update = bridge.takeFrame() {
+        if let update = bridge.takeFrame(forceFull: texture == nil) {
             upload(update)
         }
 

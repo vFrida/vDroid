@@ -7,6 +7,7 @@ struct VMSettings: Codable, Equatable, Hashable {
     var memoryMB: Int
     var resolution: String
     var lcdDensity: Int
+    var displayCount: Int
     var adbPort: Int
     var fastbootPort: Int
     var audioEnabled: Bool
@@ -23,6 +24,7 @@ struct VMSettings: Codable, Equatable, Hashable {
         memoryMB: Int,
         resolution: String,
         lcdDensity: Int,
+        displayCount: Int = 1,
         adbPort: Int,
         fastbootPort: Int,
         audioEnabled: Bool,
@@ -34,6 +36,7 @@ struct VMSettings: Codable, Equatable, Hashable {
         self.memoryMB = memoryMB
         self.resolution = resolution
         self.lcdDensity = lcdDensity
+        self.displayCount = max(1, min(4, displayCount))
         self.adbPort = adbPort
         self.fastbootPort = fastbootPort
         self.audioEnabled = audioEnabled
@@ -48,6 +51,7 @@ struct VMSettings: Codable, Equatable, Hashable {
         memoryMB = try c.decode(Int.self, forKey: .memoryMB)
         resolution = try c.decodeIfPresent(String.self, forKey: .resolution) ?? Self.defaultResolution
         lcdDensity = try c.decodeIfPresent(Int.self, forKey: .lcdDensity) ?? Self.defaultDensity
+        displayCount = max(1, min(4, try c.decodeIfPresent(Int.self, forKey: .displayCount) ?? 1))
         adbPort = try c.decodeIfPresent(Int.self, forKey: .adbPort) ?? 5556
         fastbootPort = try c.decodeIfPresent(Int.self, forKey: .fastbootPort) ?? 5557
         audioEnabled = try c.decodeIfPresent(Bool.self, forKey: .audioEnabled) ?? true
@@ -67,6 +71,7 @@ struct VMSettings: Codable, Equatable, Hashable {
             memoryMB: resolvedRAM,
             resolution: defaultResolution,
             lcdDensity: defaultDensity,
+            displayCount: 1,
             adbPort: 5556,
             fastbootPort: 5557,
             audioEnabled: true,

@@ -146,6 +146,73 @@ final class InputController {
         }
     }
 
+    /// Types printable ASCII text (plus newline and tab) into the guest using
+    /// QMP key events. Works on any focused Android text field without needing
+    /// `spice-vdagent` or ADB. Returns the number of characters queued.
+    @discardableResult
+    func typeText(_ text: String) -> Int {
+        let sequence = text.compactMap { Self.qcodeMapping(for: $0) }
+        guard !sequence.isEmpty else { return 0 }
+        send {
+            for (qcode, needsShift) in sequence {
+                if needsShift {
+                    try? self.client.sendKey("shift", down: true)
+                }
+                try? self.client.sendKey(qcode, down: true)
+                try? self.client.sendKey(qcode, down: false)
+                if needsShift {
+                    try? self.client.sendKey("shift", down: false)
+                }
+                Thread.sleep(forTimeInterval: 0.008)
+            }
+        }
+        return sequence.count
+    }
+
+    private static func qcodeMapping(for ch: Character) -> (String, Bool)? {
+        switch ch {
+        case "a"..."z": return (String(ch), false)
+        case "A"..."Z": return (String(ch).lowercased(), true)
+        case "0"..."9": return (String(ch), false)
+        case " ": return ("spc", false)
+        case "\n", "\r": return ("ret", false)
+        case "\t": return ("tab", false)
+        case "-": return ("minus", false)
+        case "_": return ("minus", true)
+        case "=": return ("equal", false)
+        case "+": return ("equal", true)
+        case "[": return ("bracket_left", false)
+        case "{": return ("bracket_left", true)
+        case "]": return ("bracket_right", false)
+        case "}": return ("bracket_right", true)
+        case "\\": return ("backslash", false)
+        case "|": return ("backslash", true)
+        case ";": return ("semicolon", false)
+        case ":": return ("semicolon", true)
+        case "'": return ("apostrophe", false)
+        case "\"": return ("apostrophe", true)
+        case "`": return ("grave_accent", false)
+        case "~": return ("grave_accent", true)
+        case ",": return ("comma", false)
+        case "<": return ("comma", true)
+        case ".": return ("dot", false)
+        case ">": return ("dot", true)
+        case "/": return ("slash", false)
+        case "?": return ("slash", true)
+        case "!": return ("1", true)
+        case "@": return ("2", true)
+        case "#": return ("3", true)
+        case "$": return ("4", true)
+        case "%": return ("5", true)
+        case "^": return ("6", true)
+        case "&": return ("7", true)
+        case "*": return ("8", true)
+        case "(": return ("9", true)
+        case ")": return ("0", true)
+        default: return nil
+        }
+    }
+
     // MARK: Internal
 
     private func flushMoves() {
