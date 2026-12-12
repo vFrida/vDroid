@@ -1,0 +1,225 @@
+# Plan: VirtDroid — macOS 上的 Android 16 VM 运行器（C 方案）
+
+## 1. 目标
+
+开发一个原生 macOS 应用 **VirtDroid**，直接运行现有的 UTM/QEMU 镜像：
+
+- `EX16/UTM-VM-lineage-EvolutionX-16.0-20261211-virtio_arm64-11.0-Vanilla-Unofficial.zip`
+- 解压后的 `.utm` bundle（`config.plist` + `Data/*.qcow2` + `efi_vars.fd`）
+
+要求：
+
+- 单窗口内嵌显示，不依赖 QEMU cocoa 独立窗口
+- 通过 QEMU 官方 API 控制（QMP + D-Bus display），不解析 CLI 输出
+- Apple Silicon + HVF 加速
+- 可导入、启动、停止、重置、截图、串口控制台、快照
+- 后续可扩展音频、剪贴板、共享目录
+
+## 2. 技术决策
+
+### 选择 C：QEMU + 自定义显示前端
+
+实现方式：**QEMU 官方 `-display dbus` + App 侧实现 `org.qemu.Display1.Listener`**
+
+理由：
+
+- QEMU 无稳定嵌入式库 API，D-Bus display 是官方支持的 out-of-process UI 接口
+- 不改 QEMU 源码，避免维护 fork
+- 提供共享内存 Scanout（ScanoutMap/UpdateMap），延迟低于 VNC
+- 同时暴露键盘/鼠标/多点触控/音频/剪贴板/串口接口
+- QMP 负责生命周期与输入，D-Bus 负责显示与多媒体
+
+### 不选
+
+- D（Virtualization.framework）：设备模型不匹配（无 virtio-gpu-gl、无 AC97、NAT 无 hostfwd），需重做镜像
+- VNC 内嵌：延迟和 CPU 开销高于共享内存
+- libvirt：macOS/HVF 不支持
+- 修改 QEMU 增加编译期 backend：维护成本高，D-Bus 已覆盖需求
+
+## 3. 环境验证结果
+
+- QEMU 11.1.4（Homebrew），支持 `-display dbus`、`-audiodev dbus`
+- 支持 `virtio-gpu-pci`，**不支持 `virtio-gpu-gl-pci`**（无 virgl）
+- 镜像带 SwiftShader，现有启动使用 `virtio-gpu-pci`，2D 路线可行
+- `ScanoutMap` / `UpdateMap` 接口存在，macOS 通过 memfd 临时文件 + FD 传递
+- `dbus-daemon` 已安装（Homebrew 1.16.6），glib/GDBus 可用
+- QEMU 依赖 40 个 dylib，edk2 64MB，发布需打包
+
+### Phase 0 Spike 结果（2026-12-12，已完成）
+
+- 私有 `dbus-daemon` + `qemu -display dbus,addr=unix:path=...` 启动成功
+- `RegisterListener` 通过 socketpair FD 注册成功；QEMU 侧是 auth server，App 侧用 `G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT` 建 peer 连接
+- 收到 `ScanoutMap`：`720x1280`、`stride=3072`、`pixman_format=0x20020888`（x8r8g8b8），mmap 3.8MB
+- 首帧已渲染为 Android 锁屏界面，证明共享内存显示链路可用
+- QEMU 11.1.4 的 `virtio-gpu-pci` 2D 路线满足当前 SwiftShader 镜像
+
+### Phase 1 进展（2026-12-12）
+
+- `macos-app/` Swift Package 可 `swift build` / 运行
+- 已实现：私有 dbus 启动、QEMU 启动、QMP 连接、D-Bus 显示桥、SwiftUI 单窗口、日志与状态
+- 已用 `/tmp/VirtDroid-Test.utm` 验证：`sys.boot_completed=1`，锁屏正常显示
+- 待办：键盘/鼠标/触摸映射、Metal 渲染、镜像选择/导入、快照、dylib 打包与签名
+
+镜像配置要点：
+
+- Backend=QEMU，UEFI，2 vCPU / 2048MB
+- vda/vdb qcow2，virtio-blk
+- virtio-gpu-gl-pci（实际用 virtio-gpu-pci）
+- AC97 声卡
+- 网络 Emulated，hostfwd 5555/5554
+- USB 3.0 HID
+
+## 4. 总体架构
+
+```
+VirtDroid.app (SwiftUI)
+├─ VMLibraryView / VMConfigView / VMWindowView
+├─ VMManager
+│   ├─ 私有 dbus-daemon（每个 VM 一个 session bus）
+│   ├─ QEMU Process（参数数组，不经过 shell）
+│   ├─ QmpClient（Unix socket + JSON）
+│   └─ DBusDisplayClient（GDBus + ObjC++ 桥）
+├─ VMDisplayView（NSView + Metal）
+│   ├─ ScanoutMap → mmap → MTLTexture
+│   ├─ UpdateMap → 脏矩形重绘
+│   └─ Retina / 缩放 / 光标
+├─ InputController（NSEvent → QMP input-send-event）
+├─ SerialConsole（hvc0 socket）
+├─ SnapshotManager（QMP savevm/loadvm）
+└─ LogView / StatusView
+```
+
+## 5. 目录结构
+
+```
+macos-app/
+├─ VirtDroid.xcodeproj
+├─ VirtDroid/
+│   ├─ App/
+│   │   ├─ VirtDroidApp.swift
+│   │   └─ AppState.swift
+│   ├─ VM/
+│   │   ├─ VMManager.swift
+│   │   ├─ QmpClient.swift
+│   │   ├─ QemuProcess.swift
+│   │   ├─ VMState.swift
+│   │   └─ SnapshotManager.swift
+│   ├─ Display/
+│   │   ├─ DBusDisplayClient.h/.mm
+│   │   ├─ DisplayListener.mm
+│   │   ├─ VMDisplayView.swift
+│   │   ├─ MetalRenderer.swift
+│   │   └─ CursorRenderer.swift
+│   ├─ Input/
+│   │   ├─ InputController.swift
+│   │   └─ KeycodeMap.swift
+│   ├─ UI/
+│   │   ├─ VMLibraryView.swift
+│   │   ├─ VMWindowView.swift
+│   │   ├─ SerialConsoleView.swift
+│   │   └─ SettingsView.swift
+│   └─ Resources/
+│       ├─ qemu-system-aarch64
+│       ├─ edk2-aarch64-code.fd
+│       ├─ keymaps/
+│       └─ dbus-daemon
+└─ scripts/
+    ├─ bundle-dylibs.sh
+    ├─ sign.sh
+    └─ notarize.sh
+```
+
+## 6. 核心流程
+
+### 6.1 启动
+
+1. 解压/校验镜像（vda/vdb/efi_vars）
+2. 创建状态目录：`~/Library/Application Support/VirtDroid/VMs/<uuid>/`
+3. 启动私有 `dbus-daemon --session --address=unix:path=<bus.sock> --nofork`
+4. 启动 QEMU：
+   - `-display dbus,addr=unix:path=<bus.sock>,gl=off`
+   - `-qmp unix:<qmp.sock>,server=on,wait=off`
+   - 保留 pflash/virtio-blk/net/usb/serial
+   - MVP 音频用 `-audiodev coreaudio`
+5. QMP 连接，等待 `query-status` running
+6. GDBus 连接 bus，等待 `/org/qemu/Display1/VM`
+7. 枚举 Console，调用 `RegisterListener`
+8. 显示窗口，开始渲染
+
+### 6.2 显示
+
+- App 在 Listener 的 `Interfaces` 中声明支持 `org.qemu.Display1.Listener.Unix.Map`
+- QEMU 优先调用 `ScanoutMap(fd, offset, width, height, stride, pixman_format)`
+- App `mmap`，按 `X8R8G8B8`/`A8R8G8B8` 转 `BGRA8Unorm`
+- `UpdateMap(x,y,w,h)` 只更新脏矩形
+- `CVDisplayLink` 驱动，主线程合并重绘
+- 光标：`CursorDefine`/`MouseSet` 软件绘制，或隐藏由 guest 绘制
+- 动态分辨率：`Console.SetUIInfo` / `UIInfo.Apply`
+
+### 6.3 输入
+
+统一走 QMP `input-send-event`：
+
+- 键盘：macOS keycode → QEMU qcode
+- 鼠标：`abs`（usb-tablet）或 `rel`
+- 触摸：`mtt`（begin/update/end）
+- 滚轮：`btn` wheel-up/down
+- 组合键捕获/释放（Cmd/Ctrl 切换）
+
+### 6.4 生命周期
+
+- start / stop（QMP quit）/ reset（system_reset）/ powerdown
+- 关闭窗口策略：停止 or 后台保留
+- 崩溃清理：QEMU、dbus-daemon、socket
+- 日志：QEMU stdout/stderr、serial.log、dbus.log
+
+### 6.5 扩展
+
+- 音频：`Audio.RegisterOutListener` → AVAudioEngine
+- 剪贴板：`Clipboard.Register/Grab/Request` ↔ NSPasteboard
+- 快照：QMP `savevm`/`loadvm` 或 qcow2 snapshot
+- 共享目录：virtio-9p（macOS 比 virtiofs 稳）
+
+## 7. 里程碑
+
+| 阶段 | 内容 | 验收 | 预估 |
+|---|---|---|---|
+| 0 Spike | 私有 dbus + `-display dbus` + gdbus 枚举 + C/GDBus listener 验证 ScanoutMap、FD、帧率 | ✅ 已拿到 720x1280 首帧并渲染锁屏 | 完成 |
+| 1 MVP | Swift App 骨架、QMP、启动/停止/状态、D-Bus 显示、键盘鼠标 | 单窗口可显示 Android（骨架已完成，输入/性能待补） | 进行中 |
+| 2 体验 | 脏矩形、Retina、全屏、缩放、串口、日志、截图 | 流畅度达标、可调试 | 1~2 周 |
+| 3 完善 | 音频、剪贴板、快照、共享目录、多显示器 | 功能完整 | 2~3 周 |
+| 4 发布 | dylib 打包、签名、公证、DMG、自动更新 | 可分发安装 | 1~2 周 |
+
+## 8. 风险与应对
+
+| 风险 | 应对 |
+|---|---|
+| macOS ScanoutMap FD/格式不兼容 | Spike 先验证；退化到 `Scanout` 字节数组 |
+| Homebrew QEMU 无 virgl | 使用 SwiftShader 镜像；必要时自编 QEMU + virglrenderer |
+| dbus-daemon 分发 | 内置 + 私有配置；遵守 AFL/GPL |
+| 输入映射不跟手 | qcode 表逐键验证；触摸用 mtt |
+| QEMU 子进程签名/沙盒 | 先非沙盒 Developer ID；统一签名所有 Mach-O |
+| QEMU 升级接口变动 | 锁定 11.1.4；运行时能力探测 |
+| 性能/功耗 | Metal 上传 + 脏矩形；限制帧率；监控 CPU |
+
+## 9. 验收标准
+
+- 导入 zip 后一键启动，10 秒内出现 QEMU 画面
+- `sys.boot_completed=1`，桌面可操作
+- 键盘、鼠标、触摸、滚轮正常
+- 关闭/重启/重置/截图/串口可用
+- 连续运行 30 分钟无崩溃、无明显内存增长
+- 签名公证后的 DMG 在干净 Mac 上可安装运行
+
+## 10. 应用标识
+
+- 应用名：**VirtDroid**
+- 工程：`VirtDroid.xcodeproj`
+- Bundle ID：`com.virtdroid.VirtDroid`（如有团队域名再替换）
+- 状态目录：`~/Library/Application Support/VirtDroid/`
+
+## 11. 待确认
+
+1. 最低 macOS 版本 / 是否仅 Apple Silicon？
+2. 首发是否必须含音频、剪贴板、快照？
+3. 分发方式：官网 DMG / 内部 / App Store？
