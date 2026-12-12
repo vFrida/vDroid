@@ -57,8 +57,9 @@
 
 - `macos-app/` Swift Package 可 `swift build` / 运行
 - 已实现：私有 dbus 启动、QEMU 启动、QMP 连接、D-Bus 显示桥、SwiftUI 单窗口、日志与状态
+- 已实现：键盘/鼠标/滚轮输入映射（`Input/KeycodeMap.swift`、`Input/InputController.swift`），事件走私有串行队列 + 鼠标移动合并，QMP 加锁线程安全；显示视图支持首响应者与跟踪区
 - 已用 `/tmp/VirtDroid-Test.utm` 验证：`sys.boot_completed=1`，锁屏正常显示
-- 待办：键盘/鼠标/触摸映射、Metal 渲染、镜像选择/导入、快照、dylib 打包与签名
+- 待办：Metal 渲染、镜像选择/导入、快照、dylib 打包与签名
 
 镜像配置要点：
 
