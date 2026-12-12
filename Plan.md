@@ -58,8 +58,17 @@
 - `macos-app/` Swift Package 可 `swift build` / 运行
 - 已实现：私有 dbus 启动、QEMU 启动、QMP 连接、D-Bus 显示桥、SwiftUI 单窗口、日志与状态
 - 已实现：键盘/鼠标/滚轮输入映射（`Input/KeycodeMap.swift`、`Input/InputController.swift`），事件走私有串行队列 + 鼠标移动合并，QMP 加锁线程安全；显示视图支持首响应者与跟踪区
-- 已用 `/tmp/VirtDroid-Test.utm` 验证：`sys.boot_completed=1`，锁屏正常显示
-- 待办：Metal 渲染、镜像选择/导入、快照、dylib 打包与签名
+- 已实现：`.utm` 选择/EX16 自动发现 + UserDefaults 记忆
+- 已实现：Metal 渲染（`Display/MetalRenderer.swift`，MTKView + 运行时 MSL + 共享纹理），只上传脏矩形、按帧通知重绘；Retina 自动、等比缩放、黑边填充
+- 已实现：PNG 截图（工具栏 Screenshot…）
+- 已实现：`build.sh` 组装 .app、打包 Homebrew dylib 为 @rpath、ad-hoc 签名并通过 `codesign --verify`
+- 已用 `/tmp/VirtDroid-Test.utm` 验证：`sys.boot_completed=1`，锁屏经 Metal 正常显示；空闲时 app ~0% CPU、QEMU ~4%
+- 待办：串口控制台、快照、正式签名/公证
+
+### Phase 2 进展（2026-12-12）
+
+- 脏矩形更新、Metal 渲染、Retina、截图已完成
+- 待办：全屏/缩放快捷键、串口控制台、日志分栏
 
 镜像配置要点：
 
@@ -186,10 +195,10 @@ macos-app/
 | 阶段 | 内容 | 验收 | 预估 |
 |---|---|---|---|
 | 0 Spike | 私有 dbus + `-display dbus` + gdbus 枚举 + C/GDBus listener 验证 ScanoutMap、FD、帧率 | ✅ 已拿到 720x1280 首帧并渲染锁屏 | 完成 |
-| 1 MVP | Swift App 骨架、QMP、启动/停止/状态、D-Bus 显示、键盘鼠标 | 单窗口可显示 Android（骨架已完成，输入/性能待补） | 进行中 |
-| 2 体验 | 脏矩形、Retina、全屏、缩放、串口、日志、截图 | 流畅度达标、可调试 | 1~2 周 |
+| 1 MVP | Swift App 骨架、QMP、启动/停止/状态、D-Bus 显示、键盘鼠标、Metal 渲染 | 单窗口可显示 Android 并流畅操作 | 完成 |
+| 2 体验 | 全屏、缩放、串口、日志分栏 | 流畅度达标、可调试 | 进行中（脏矩形/Metal/Retina/截图已完成） |
 | 3 完善 | 音频、剪贴板、快照、共享目录、多显示器 | 功能完整 | 2~3 周 |
-| 4 发布 | dylib 打包、签名、公证、DMG、自动更新 | 可分发安装 | 1~2 周 |
+| 4 发布 | 正式签名、公证、DMG、自动更新 | 可分发安装 | 进行中（.app 组装/dylib 打包/ad-hoc 签名已完成） |
 
 ## 8. 风险与应对
 
