@@ -8,7 +8,7 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            toolbar
+            VMToolbar(manager: manager, snapshots: manager.snapshots, viewOptions: viewOptions)
             Divider()
             HSplitView {
                 DisplayPane(bridge: manager.display, input: manager.input, options: viewOptions)
@@ -24,51 +24,6 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 900, minHeight: 680)
-    }
-
-    private var toolbar: some View {
-        HStack(spacing: 12) {
-            Button("Start") { manager.start() }
-                .disabled(manager.isRunning)
-            Button("Stop") { manager.stop() }
-                .disabled(!manager.isRunning)
-            Button("Reset") { manager.reset() }
-                .disabled(!manager.isRunning)
-
-            Divider().frame(height: 20)
-
-            Button("Choose .utm…") { manager.chooseImage() }
-                .disabled(manager.isRunning)
-            Button("Screenshot…") { manager.saveScreenshot() }
-                .disabled(!manager.isRunning)
-            Menu("View") {
-                Button("Fit to Window") { viewOptions.fitToWindow() }
-                Button("Actual Size") { viewOptions.actualSize() }
-                Divider()
-                Button("Zoom In") { viewOptions.zoomIn() }
-                Button("Zoom Out") { viewOptions.zoomOut() }
-                Divider()
-                Button("Toggle Full Screen") {
-                    NSApp.keyWindow?.toggleFullScreen(nil)
-                }
-            }
-
-            Divider().frame(height: 20)
-
-            Text(manager.status)
-                .font(.system(.body, design: .monospaced))
-            Text(manager.imagePath)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-
-            Spacer()
-
-            DisplayStatus(bridge: manager.display)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
     }
 
     private var sidePane: some View {
@@ -87,6 +42,12 @@ struct ContentView: View {
             switch sidePanel {
             case .serial:
                 SerialConsoleView(console: manager.serial)
+            case .snapshots:
+                SnapshotsView(
+                    snapshots: manager.snapshots,
+                    isVMRunning: manager.isRunning,
+                    hasImage: manager.imagePath.hasSuffix(".utm")
+                )
             case .log:
                 logPane
             }
@@ -112,9 +73,61 @@ struct ContentView: View {
 
 private enum SidePanel: String, CaseIterable, Identifiable {
     case serial = "Serial Console"
+    case snapshots = "Snapshots"
     case log = "App Log"
 
     var id: String { rawValue }
+}
+
+private struct VMToolbar: View {
+    @ObservedObject var manager: VMManager
+    @ObservedObject var snapshots: SnapshotManager
+    @ObservedObject var viewOptions: DisplayViewOptions
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button("Start") { manager.start() }
+                .disabled(manager.isRunning || snapshots.isBusy)
+            Button("Stop") { manager.stop() }
+                .disabled(!manager.isRunning || snapshots.isBusy)
+            Button("Reset") { manager.reset() }
+                .disabled(!manager.isRunning || snapshots.isBusy)
+
+            Divider().frame(height: 20)
+
+            Button("Choose .utm…") { manager.chooseImage() }
+                .disabled(manager.isRunning || snapshots.isBusy)
+            Button("Screenshot…") { manager.saveScreenshot() }
+                .disabled(!manager.isRunning)
+            Menu("View") {
+                Button("Fit to Window") { viewOptions.fitToWindow() }
+                Button("Actual Size") { viewOptions.actualSize() }
+                Divider()
+                Button("Zoom In") { viewOptions.zoomIn() }
+                Button("Zoom Out") { viewOptions.zoomOut() }
+                Divider()
+                Button("Toggle Full Screen") {
+                    NSApp.keyWindow?.toggleFullScreen(nil)
+                }
+            }
+
+            Divider().frame(height: 20)
+
+            Text(snapshots.busyMessage ?? manager.status)
+                .font(.system(.body, design: .monospaced))
+            Text(manager.imagePath)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Spacer()
+
+            DisplayStatus(bridge: manager.display)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
 }
 
 private struct DisplayStatus: View {

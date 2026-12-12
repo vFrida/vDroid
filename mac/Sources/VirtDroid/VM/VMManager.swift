@@ -23,6 +23,7 @@ final class VMManager: ObservableObject {
 
     let display = DisplayBridge()
     let serial = SerialConsole()
+    let snapshots = SnapshotManager()
 
     private var config: VMConfig?
     private var qmp: QmpClient?
@@ -36,6 +37,9 @@ final class VMManager: ObservableObject {
     init() {
         serial.onFirstData = { [weak self] in
             self?.appendLog("serial output received")
+        }
+        snapshots.onLog = { [weak self] message in
+            self?.appendLog(message)
         }
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -90,6 +94,8 @@ final class VMManager: ObservableObject {
         imagePath = url.path
         UserDefaults.standard.set(url.path, forKey: Self.selectedImageKey)
         appendLog("image: \(url.path)")
+        snapshots.configure(imageURL: url, qmp: nil, snapshotDevices: [])
+        snapshots.refresh()
     }
 
     func start() {
@@ -112,6 +118,7 @@ final class VMManager: ObservableObject {
         }
         qmp?.close()
         qmp = nil
+        snapshots.configure(imageURL: config?.image, qmp: nil, snapshotDevices: [])
         display.stop()
         serial.stop()
         input = nil
@@ -127,12 +134,14 @@ final class VMManager: ObservableObject {
         isRunning = false
         status = "Stopped"
         appendLog("stopped")
+        snapshots.refresh()
     }
 
     private func cleanup() {
         try? qmp?.quit()
         qmp?.close()
         qmp = nil
+        snapshots.configure(imageURL: config?.image, qmp: nil, snapshotDevices: [])
         display.stop()
         serial.stop()
         input = nil
@@ -228,6 +237,14 @@ final class VMManager: ObservableObject {
         status = "Starting QEMU"
         appendLog("starting qemu")
 
+        let efiIsQcow2 = SnapshotManager.isQcow2File(efiVars)
+        let efiVarsDrive = efiIsQcow2
+            ? "if=pflash,unit=1,file=\(efiVars.path),format=qcow2,node-name=efi-vars-node"
+            : "if=pflash,unit=1,file=\(efiVars.path)"
+        let snapshotDevices = efiIsQcow2
+            ? ["efi-vars-node", "vda-node", "vdb-node"]
+            : ["vda-node", "vdb-node"]
+
         let qemu = Process()
         qemu.executableURL = URL(fileURLWithPath: Self.qemuBinaryPath())
         qemu.currentDirectoryURL = dataDirectory
@@ -238,9 +255,9 @@ final class VMManager: ObservableObject {
             "-m", "\(config.memoryMB)",
             "-smp", "\(config.cpus)",
             "-drive", "if=pflash,unit=0,file=\(Self.efiCodePath()),file.locking=off,format=raw,readonly=on",
-            "-drive", "if=pflash,unit=1,file=\(efiVars.path)",
-            "-drive", "file=\(vda.path),if=none,id=vda,format=qcow2,discard=unmap,detect-zeroes=unmap",
-            "-drive", "file=\(vdb.path),if=none,id=vdb,format=qcow2,discard=unmap,detect-zeroes=unmap",
+            "-drive", efiVarsDrive,
+            "-drive", "file=\(vda.path),if=none,id=vda,node-name=vda-node,format=qcow2,discard=unmap,detect-zeroes=unmap",
+            "-drive", "file=\(vdb.path),if=none,id=vdb,node-name=vdb-node,format=qcow2,discard=unmap,detect-zeroes=unmap",
             "-device", "virtio-blk-pci,drive=vda,bootindex=0",
             "-device", "virtio-blk-pci,drive=vdb,bootindex=1",
             "-device", "virtio-net-pci,netdev=net0",
@@ -276,6 +293,10 @@ final class VMManager: ObservableObject {
         qmp = client
         let qemuStatus = try client.queryStatus()
         appendLog("qemu status: \(qemuStatus)")
+
+        snapshots.configure(imageURL: config.image, qmp: client,
+                            snapshotDevices: snapshotDevices, vmstateNode: "vda-node")
+        snapshots.refresh()
 
         try display.start(busAddress: "unix:path=\(busPath)",
                           consolePath: "/org/qemu/Display1/Console_0")

@@ -161,6 +161,92 @@ final class QmpClient {
         try mouseButton(button, down: false)
     }
 
+    // MARK: Block nodes & snapshot jobs
+
+    func queryNamedBlockNodes() throws -> [[String: Any]] {
+        let result = try execute("query-named-block-nodes")
+        return result as? [[String: Any]] ?? []
+    }
+
+    func queryJobs() throws -> [[String: Any]] {
+        let result = try execute("query-jobs")
+        return result as? [[String: Any]] ?? []
+    }
+
+    func jobDismiss(id: String) throws {
+        _ = try execute("job-dismiss", arguments: ["id": id])
+    }
+
+    func snapshotSave(jobId: String, tag: String, vmstateNode: String,
+                      devices: [String], timeout: TimeInterval = 180) throws {
+        try runJob(
+            command: "snapshot-save",
+            jobId: jobId,
+            arguments: [
+                "job-id": jobId,
+                "tag": tag,
+                "vmstate": vmstateNode,
+                "devices": devices,
+            ],
+            timeout: timeout
+        )
+    }
+
+    func snapshotLoad(jobId: String, tag: String, vmstateNode: String,
+                      devices: [String], timeout: TimeInterval = 180) throws {
+        try runJob(
+            command: "snapshot-load",
+            jobId: jobId,
+            arguments: [
+                "job-id": jobId,
+                "tag": tag,
+                "vmstate": vmstateNode,
+                "devices": devices,
+            ],
+            timeout: timeout
+        )
+    }
+
+    func snapshotDelete(jobId: String, tag: String, devices: [String],
+                        timeout: TimeInterval = 180) throws {
+        try runJob(
+            command: "snapshot-delete",
+            jobId: jobId,
+            arguments: [
+                "job-id": jobId,
+                "tag": tag,
+                "devices": devices,
+            ],
+            timeout: timeout
+        )
+    }
+
+    private func runJob(command: String, jobId: String,
+                        arguments: [String: Any], timeout: TimeInterval) throws {
+        _ = try execute(command, arguments: arguments)
+
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let jobs = try queryJobs()
+            if let job = jobs.first(where: { ($0["id"] as? String) == jobId }) {
+                let status = job["status"] as? String ?? ""
+                if status == "concluded" {
+                    let errorMessage = job["error"] as? String
+                    try? jobDismiss(id: jobId)
+                    if let errorMessage, !errorMessage.isEmpty {
+                        throw QmpError.commandFailed(errorMessage)
+                    }
+                    return
+                }
+            } else {
+                // Job already auto-dismissed or gone.
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        throw QmpError.commandFailed("\(command) timed out after \(Int(timeout))s")
+    }
+
     func close() {
         if fd >= 0 {
             Darwin.close(fd)

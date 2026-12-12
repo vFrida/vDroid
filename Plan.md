@@ -63,7 +63,7 @@
 - 已实现：PNG 截图（工具栏 Screenshot…）
 - 已实现：`build.sh` 组装 .app、打包 Homebrew dylib 为 @rpath、ad-hoc 签名并通过 `codesign --verify`
 - 已用 `/tmp/VirtDroid-Test.utm` 验证：`sys.boot_completed=1`，锁屏经 Metal 正常显示；空闲时 app ~0% CPU、QEMU ~4%
-- 待办：快照、正式签名/公证
+- 待办：正式签名/公证
 
 ### Phase 2 进展（2026-12-12）
 
@@ -73,6 +73,16 @@
 - 全屏/缩放已完成：Fit to Window / Actual Size（⌘9 / ⌘0）、⌘= / ⌘- 缩放、触控板捏合、工具栏 View 菜单与 Display 主菜单；输入坐标随缩放同步
 - 注意：当前镜像未启动 console 服务（无 `init.svc.console`），串口仅能看内核日志；发送功能需 guest 配置 console shell
 - Phase 2 全部完成
+
+### Phase 3 进展（2026-12-12）
+
+- 快照管理已完成（`VM/SnapshotManager.swift`、`UI/SnapshotsView.swift`、`VM/QmpClient.swift`）：
+  - 运行态通过 QMP 异步 job API（`snapshot-save` / `snapshot-load` / `snapshot-delete`、`query-jobs`、`job-dismiss`、`query-named-block-nodes`）保存/恢复/删除含内存状态的 Live 快照
+  - 启动 QEMU 时为 `vda` / `vdb` 及 qcow2 格式的 `efi_vars.fd`（自动检测 `QFI\xfb` 魔数）分配 `node-name`，覆盖完整磁盘与 UEFI 变量
+  - 停止态通过 `qemu-img info --output=json` 与 `qemu-img snapshot` 支持查看、创建、恢复（仅 Disk 快照）与删除离线磁盘快照，并带失败回滚
+  - 右侧分栏新增 `Snapshots` 标签页，支持列表、Live/Disk 标识、恢复/删除确认弹窗、快照执行期间锁定生命周期按钮
+  - 已验证：QEMU 11.1.4 完整设备组 QMP `snapshot-save` / `snapshot-load` / `snapshot-delete` 通过；`SnapshotManager` 离线生命周期测试与 `swift build -c release` 通过
+- 待办：音频（D-Bus Audio / 音量静音）、剪贴板、共享目录（virtio-9p）、多显示器
 
 镜像配置要点：
 
@@ -202,7 +212,7 @@ macos-app/
 | 0 Spike | 私有 dbus + `-display dbus` + gdbus 枚举 + C/GDBus listener 验证 ScanoutMap、FD、帧率 | ✅ 已拿到 720x1280 首帧并渲染锁屏 | 完成 |
 | 1 MVP | Swift App 骨架、QMP、启动/停止/状态、D-Bus 显示、键盘鼠标、Metal 渲染 | 单窗口可显示 Android 并流畅操作 | 完成 |
 | 2 体验 | 全屏、缩放、串口、日志分栏 | 流畅度达标、可调试 | 完成 |
-| 3 完善 | 音频、剪贴板、快照、共享目录、多显示器 | 功能完整 | 2~3 周 |
+| 3 完善 | 音频、剪贴板、快照、共享目录、多显示器 | 功能完整 | 进行中（快照已完成） |
 | 4 发布 | 正式签名、公证、DMG、自动更新 | 可分发安装 | 进行中（.app 组装/dylib 打包/ad-hoc 签名已完成） |
 
 ## 8. 风险与应对
