@@ -70,8 +70,9 @@
 - 脏矩形更新、Metal 渲染、Retina、截图已完成
 - 串口控制台已完成：QEMU `socket` chardev + `serial.log`，Unix socket 双向读写、ANSI 清理、10Hz 限流；右侧分栏 Serial Console / App Log，支持发送命令
 - 控制台输出用 NSTextView 增量追加，启动日志刷屏时 app CPU 从 ~99% 降至 ~2%
+- 全屏/缩放已完成：Fit to Window / Actual Size（⌘9 / ⌘0）、⌘= / ⌘- 缩放、触控板捏合、工具栏 View 菜单与 Display 主菜单；输入坐标随缩放同步
 - 注意：当前镜像未启动 console 服务（无 `init.svc.console`），串口仅能看内核日志；发送功能需 guest 配置 console shell
-- 待办：全屏/缩放快捷键
+- Phase 2 全部完成
 
 镜像配置要点：
 
@@ -200,7 +201,7 @@ macos-app/
 |---|---|---|---|
 | 0 Spike | 私有 dbus + `-display dbus` + gdbus 枚举 + C/GDBus listener 验证 ScanoutMap、FD、帧率 | ✅ 已拿到 720x1280 首帧并渲染锁屏 | 完成 |
 | 1 MVP | Swift App 骨架、QMP、启动/停止/状态、D-Bus 显示、键盘鼠标、Metal 渲染 | 单窗口可显示 Android 并流畅操作 | 完成 |
-| 2 体验 | 全屏、缩放、串口、日志分栏 | 流畅度达标、可调试 | 进行中（脏矩形/Metal/Retina/截图/串口已完成） |
+| 2 体验 | 全屏、缩放、串口、日志分栏 | 流畅度达标、可调试 | 完成 |
 | 3 完善 | 音频、剪贴板、快照、共享目录、多显示器 | 功能完整 | 2~3 周 |
 | 4 发布 | 正式签名、公证、DMG、自动更新 | 可分发安装 | 进行中（.app 组装/dylib 打包/ad-hoc 签名已完成） |
 
