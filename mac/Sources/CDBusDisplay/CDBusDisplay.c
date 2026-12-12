@@ -351,7 +351,7 @@ VDDbusDisplay *vd_dbus_display_start(const char *bus_address,
 
     display->loop = g_main_loop_new(display->context, FALSE);
     display->running = TRUE;
-    display->thread = g_thread_new("virtdroid-display", display_thread, display);
+    display->thread = g_thread_new("vdroid-display", display_thread, display);
 
     g_main_context_pop_thread_default(display->context);
     return display;
@@ -673,7 +673,7 @@ VDDbusAudio *vd_dbus_audio_start(const char *bus_address,
     g_dbus_connection_start_message_processing(audio->peer);
 
     audio->loop = g_main_loop_new(audio->context, FALSE);
-    audio->thread = g_thread_new("virtdroid-audio", audio_thread, audio);
+    audio->thread = g_thread_new("vdroid-audio", audio_thread, audio);
 
     g_main_context_pop_thread_default(audio->context);
     return audio;
@@ -1025,7 +1025,7 @@ VDDbusClipboard *vd_dbus_clipboard_start(const char *bus_address,
     g_source_attach(reg_source, cb->context);
     g_source_unref(reg_source);
 
-    cb->thread = g_thread_new("virtdroid-clipboard", clipboard_thread, cb);
+    cb->thread = g_thread_new("vdroid-clipboard", clipboard_thread, cb);
 
     g_main_context_pop_thread_default(cb->context);
     return cb;

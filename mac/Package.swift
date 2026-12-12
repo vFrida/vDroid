@@ -2,10 +2,10 @@
 import PackageDescription
 
 let package = Package(
-    name: "VirtDroid",
+    name: "vDroid",
     platforms: [.macOS(.v14)],
     products: [
-        .executable(name: "VirtDroid", targets: ["VirtDroid"]),
+        .executable(name: "vDroid", targets: ["vDroid"]),
     ],
     targets: [
         .target(
@@ -29,9 +29,9 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "VirtDroid",
+            name: "vDroid",
             dependencies: ["CDBusDisplay"],
-            path: "Sources/VirtDroid"
+            path: "Sources/vDroid"
         ),
     ],
     swiftLanguageVersions: [.v5]

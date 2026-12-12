@@ -1,8 +1,8 @@
-# VirtDroid
+# vDroid
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-VirtDroid is a native macOS app that runs existing UTM/QEMU Android images
+vDroid is a native macOS app that runs existing UTM/QEMU Android images
 (e.g. an Android 16 / EvolutionX 16 virtio image) inside a single window,
 without a separate QEMU window and without a VNC client.
 
@@ -30,7 +30,7 @@ It drives QEMU through official interfaces only:
 ## How it works
 
 ```
-VirtDroid.app (SwiftUI)
+vDroid.app (SwiftUI)
 ├─ VMManager               lifecycle, QEMU/dbus processes, logs
 ├─ QmpClient               Unix socket + JSON, serialized with a lock
 ├─ DisplayBridge           D-Bus frames -> CGImage (throttled to 30 fps)
@@ -68,14 +68,14 @@ brew install qemu dbus glib gettext
 
 ```sh
 cd mac
-./build.sh                 # release .app -> mac/build/VirtDroid.app
+./build.sh                 # release .app -> mac/build/vDroid.app
 ./build.sh --debug         # debug build
-./build.sh --dmg           # also create build/VirtDroid-<ver>.dmg
+./build.sh --dmg           # also create build/vDroid-<ver>.dmg
 ./build.sh --sign "Developer ID Application: ..."
 ./build.sh --no-bundle-dylibs   # link Homebrew dylibs at runtime instead
 ```
 
-`build.sh` compiles the Swift package, assembles `VirtDroid.app`, recursively
+`build.sh` compiles the Swift package, assembles `vDroid.app`, recursively
 bundles the non-system dylibs into `Contents/Frameworks` with `@rpath`
 install names, and ad-hoc signs the bundle.
 
@@ -84,7 +84,7 @@ For development you can also use SwiftPM directly:
 ```sh
 cd mac
 swift build
-swift run VirtDroid
+swift run vDroid
 ```
 
 > QEMU, `dbus-daemon` and the edk2 firmware are still resolved from Homebrew
@@ -94,23 +94,17 @@ swift run VirtDroid
 
 GUI:
 
-1. Launch `VirtDroid.app`
-2. Click **Choose .utm…** and pick your `.utm` bundle (or rely on auto-discovery)
+1. Launch `vDroid.app`
+2. Click **Import .zip…** (or drag and drop a `UTM-VM-*.zip` / `.utm` bundle onto the window), configure CPU/RAM/display/ports, and create the Android environment
 3. Click **Start**
 
-Auto-start from the command line, pointing at a specific image:
+Auto-start the last selected VM from the command line:
 
 ```sh
-VIRTDROID_IMAGE=/path/to/VM.utm \
-  ./mac/build/VirtDroid.app/Contents/MacOS/VirtDroid --autostart
+open ./mac/build/vDroid.app --args --autostart
 ```
 
-Image discovery order:
-
-1. `VIRTDROID_IMAGE` environment variable
-2. Last picked image (persisted in `UserDefaults`)
-3. `../EX16`, `EX16`, `../LOS`, `LOS` (relative to the current directory)
-4. `~/android-lineage-qemu/EX16`
+Managed environments are stored in `~/Library/Application Support/vDroid/VMs/`.
 
 ### VM image format
 
@@ -132,13 +126,13 @@ VM.utm/
 - virtio-blk (vda boot, vdb data), virtio-net (user NAT), virtio-rng, virtio-gpu-pci
 - Intel HDA audio, USB 3.0 xHCI with tablet/keyboard/mouse
 - ADB forwarded to `127.0.0.1:5556`, fastboot to `127.0.0.1:5557`
-- Serial console log: `<tmp>/VirtDroid-<vm>/serial.log`
+- Serial console log: `<tmp>/vDroid-<vm>/serial.log`
 
 ## Runtime files
 
-- State/logs: `~/Library/Application Support/VirtDroid/<vm>/`
-  (`virtdroid.log`, `qemu.log`, `dbus.log`)
-- Sockets and serial: `$(getconf DARWIN_USER_TEMP_DIR)/VirtDroid-<vm>/`
+- State/logs: `~/Library/Application Support/vDroid/<vm>/`
+  (`vdroid.log`, `qemu.log`, `dbus.log`)
+- Sockets and serial: `$(getconf DARWIN_USER_TEMP_DIR)/vDroid-<vm>/`
   (`bus.sock`, `qmp.sock`, `serial.log`)
 
 ## Booting straight into the system (no GRUB menu)
@@ -165,7 +159,7 @@ the original disk image. Recovery/bootonce branches can be left unchanged.
 - Homebrew QEMU has no `virtio-gpu-gl`; images must use software rendering
   (SwiftShader) with `virtio-gpu-pci`
 - QEMU's QMP socket is single-client, so external tools cannot attach while
-  VirtDroid owns it
+  vDroid owns it
 - Qt/GTK D-Bus audio and clipboard listeners are not implemented
 
 ## Roadmap
@@ -186,7 +180,7 @@ mac/
 ├─ Package.swift            Swift package (executable + C target)
 ├─ build.sh                 build / bundle / sign / DMG
 ├─ Sources/CDBusDisplay/    C/GDBus display listener
-└─ Sources/VirtDroid/       SwiftUI app
+└─ Sources/vDroid/       SwiftUI app
    ├─ App/                  entry point
    ├─ VM/                   VMManager, QmpClient
    ├─ Display/              DisplayBridge, VMDisplayView

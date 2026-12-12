@@ -1,8 +1,8 @@
-# VirtDroid
+# vDroid
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-VirtDroid 是一个原生 macOS 应用，在单窗口内直接运行现有的 UTM/QEMU Android
+vDroid 是一个原生 macOS 应用，在单窗口内直接运行现有的 UTM/QEMU Android
 镜像（例如 Android 16 / EvolutionX 16 的 virtio 镜像），不需要独立的 QEMU
 窗口，也不需要 VNC 客户端。
 
@@ -27,7 +27,7 @@ VirtDroid 是一个原生 macOS 应用，在单窗口内直接运行现有的 UT
 ## 工作原理
 
 ```
-VirtDroid.app (SwiftUI)
+vDroid.app (SwiftUI)
 ├─ VMManager               生命周期、QEMU/dbus 进程、日志
 ├─ QmpClient               Unix socket + JSON，加锁串行化
 ├─ DisplayBridge           D-Bus 帧 -> CGImage（限流 30 fps）
@@ -65,14 +65,14 @@ brew install qemu dbus glib gettext
 
 ```sh
 cd mac
-./build.sh                 # release .app -> mac/build/VirtDroid.app
+./build.sh                 # release .app -> mac/build/vDroid.app
 ./build.sh --debug         # debug 构建
-./build.sh --dmg           # 额外生成 build/VirtDroid-<ver>.dmg
+./build.sh --dmg           # 额外生成 build/vDroid-<ver>.dmg
 ./build.sh --sign "Developer ID Application: ..."
 ./build.sh --no-bundle-dylibs   # 改为运行时链接 Homebrew dylib
 ```
 
-`build.sh` 会编译 Swift Package、组装 `VirtDroid.app`、把非系统 dylib 递归打包到
+`build.sh` 会编译 Swift Package、组装 `vDroid.app`、把非系统 dylib 递归打包到
 `Contents/Frameworks` 并改写成 `@rpath`，最后对 bundle 做签名。
 
 开发时也可以直接用 SwiftPM：
@@ -80,7 +80,7 @@ cd mac
 ```sh
 cd mac
 swift build
-swift run VirtDroid
+swift run vDroid
 ```
 
 > QEMU、`dbus-daemon` 和 edk2 固件目前仍从 Homebrew 解析；把它们打进
@@ -90,23 +90,17 @@ swift run VirtDroid
 
 图形界面：
 
-1. 启动 `VirtDroid.app`
-2. 点 **Choose .utm…** 选择 `.utm` bundle（或依赖自动发现）
-3. 点 **Start**
+1. 直接启动 `vDroid.app`
+2. 点击 **Import .zip…**（或拖入 `UTM-VM-*.zip` / `.utm` 到窗口），按需配置 CPU、内存、分辨率与端口创建 Android 环境
+3. 点击 **Start**
 
-命令行指定镜像并自动启动：
+命令行自动启动上次选中的 VM：
 
 ```sh
-VIRTDROID_IMAGE=/path/to/VM.utm \
-  ./mac/build/VirtDroid.app/Contents/MacOS/VirtDroid --autostart
+open ./mac/build/vDroid.app --args --autostart
 ```
 
-镜像发现顺序：
-
-1. 环境变量 `VIRTDROID_IMAGE`
-2. 上次选择的镜像（保存在 `UserDefaults`）
-3. `../EX16`、`EX16`、`../LOS`、`LOS`（相对当前目录）
-4. `~/android-lineage-qemu/EX16`
+已创建的环境保存在 `~/Library/Application Support/vDroid/VMs/`。
 
 ### 镜像格式
 
@@ -128,13 +122,13 @@ VM.utm/
 - virtio-blk（vda 启动、vdb 数据）、virtio-net（user NAT）、virtio-rng、virtio-gpu-pci
 - Intel HDA 音频，USB 3.0 xHCI + tablet/keyboard/mouse
 - ADB 转发到 `127.0.0.1:5556`，fastboot 转发到 `127.0.0.1:5557`
-- 串口日志：`<tmp>/VirtDroid-<vm>/serial.log`
+- 串口日志：`<tmp>/vDroid-<vm>/serial.log`
 
 ## 运行时文件
 
-- 状态/日志：`~/Library/Application Support/VirtDroid/<vm>/`
-  （`virtdroid.log`、`qemu.log`、`dbus.log`）
-- Socket 与串口：`$(getconf DARWIN_USER_TEMP_DIR)/VirtDroid-<vm>/`
+- 状态/日志：`~/Library/Application Support/vDroid/<vm>/`
+  （`vdroid.log`、`qemu.log`、`dbus.log`）
+- Socket 与串口：`$(getconf DARWIN_USER_TEMP_DIR)/vDroid-<vm>/`
   （`bus.sock`、`qmp.sock`、`serial.log`）
 
 ## 直接进入系统（跳过 GRUB 菜单）
@@ -159,7 +153,7 @@ bootonce 分支可保持不变。
 - 暂不支持触摸（`mtt`）、剪贴板、快照、共享目录、多显示器
 - Homebrew QEMU 无 `virtio-gpu-gl`，镜像需使用软件渲染（SwiftShader）配合
   `virtio-gpu-pci`
-- QEMU 的 QMP socket 为单客户端，VirtDroid 占用时外部工具无法接入
+- QEMU 的 QMP socket 为单客户端，vDroid 占用时外部工具无法接入
 - 尚未实现 Qt/GTK D-Bus 音频与剪贴板监听
 
 ## 路线图
@@ -180,7 +174,7 @@ mac/
 ├─ Package.swift            Swift Package（可执行 + C target）
 ├─ build.sh                 构建 / 打包 / 签名 / DMG
 ├─ Sources/CDBusDisplay/    C/GDBus 显示监听
-└─ Sources/VirtDroid/       SwiftUI 应用
+└─ Sources/vDroid/       SwiftUI 应用
    ├─ App/                  入口
    ├─ VM/                   VMManager、QmpClient
    ├─ Display/              DisplayBridge、VMDisplayView

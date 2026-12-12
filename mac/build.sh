@@ -1,8 +1,8 @@
 #!/bin/bash
 #
-# VirtDroid build script.
+# vDroid build script.
 #
-# Builds the Swift package and assembles a launchable VirtDroid.app bundle:
+# Builds the Swift package and assembles a launchable vDroid.app bundle:
 #   - compiles in release (default) or debug
 #   - writes Contents/Info.plist
 #   - bundles non-system (Homebrew) dylibs into Contents/Frameworks and
@@ -18,7 +18,7 @@
 #   ./build.sh --debug             debug build
 #   ./build.sh --sign "Developer ID Application: ..."   real signing
 #   ./build.sh --no-bundle-dylibs  link against /opt/homebrew at runtime
-#   ./build.sh --dmg               also produce build/VirtDroid-<ver>.dmg
+#   ./build.sh --dmg               also produce build/vDroid-<ver>.dmg
 #
 set -euo pipefail
 
@@ -30,8 +30,8 @@ esac
 ROOT="$(cd "$(dirname "$SELF")" && pwd)"
 cd "$ROOT"
 
-APP_NAME="VirtDroid"
-BUNDLE_ID="com.virtdroid.VirtDroid"
+APP_NAME="vDroid"
+BUNDLE_ID="com.vdroid.vDroid"
 VERSION="0.1.0"
 BUILD_NO="1"
 

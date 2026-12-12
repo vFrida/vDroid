@@ -74,7 +74,7 @@ final class DisplayMTKView: MTKView, MTKViewDelegate {
             descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
             pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
         } catch {
-            NSLog("VirtDroid: Metal pipeline setup failed: %@", error.localizedDescription)
+            NSLog("vDroid: Metal pipeline setup failed: %@", error.localizedDescription)
             return
         }
 
@@ -151,7 +151,7 @@ final class DisplayMTKView: MTKView, MTKViewDelegate {
             descriptor.usage = .shaderRead
             descriptor.storageMode = .shared
             texture = device.makeTexture(descriptor: descriptor)
-            texture?.label = "VirtDroid scanout"
+            texture?.label = "vDroid scanout"
         }
         guard let texture else { return }
 

@@ -40,7 +40,7 @@ final class SerialConsole: ObservableObject {
         let thread = Thread { [weak self] in
             self?.run(session: newSession, socketPath: socketPath)
         }
-        thread.name = "VirtDroid serial"
+        thread.name = "vDroid serial"
         thread.start()
     }
 

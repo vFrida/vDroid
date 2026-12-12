@@ -1,8 +1,8 @@
-# Plan: VirtDroid — macOS 上的 Android 16 VM 运行器（C 方案）
+# Plan: vDroid — macOS 上的 Android 16 VM 运行器（C 方案）
 
 ## 1. 目标
 
-开发一个原生 macOS 应用 **VirtDroid**，直接运行现有的 UTM/QEMU 镜像：
+开发一个原生 macOS 应用 **vDroid**，直接运行现有的 UTM/QEMU 镜像：
 
 - `EX16/UTM-VM-lineage-EvolutionX-16.0-20261211-virtio_arm64-11.0-Vanilla-Unofficial.zip`
 - 解压后的 `.utm` bundle（`config.plist` + `Data/*.qcow2` + `efi_vars.fd`）
@@ -83,7 +83,7 @@
   - 右侧分栏新增 `Snapshots` 标签页，支持列表、Live/Disk 标识、恢复/删除确认弹窗、快照执行期间锁定生命周期按钮
   - 已验证：QEMU 11.1.4 完整设备组 QMP `snapshot-save` / `snapshot-load` / `snapshot-delete` 通过；`SnapshotManager` 离线生命周期测试与 `swift build -c release` 通过
 - `UTM-VM-*.zip` 导入与本地环境管理已完成（`VM/VMImporter.swift`、`VM/VMManager.swift`、`UI/ContentView.swift`）：
-  - 移除对 `VIRTDROID_IMAGE` 环境变量的依赖，直接双击/启动 `VirtDroid.app` 即可选择或拖拽 `UTM-VM-*.zip` 自动解压校验并创建到 `~/Library/Application Support/VirtDroid/VMs/`
+  - 移除对 `VIRTDROID_IMAGE` 环境变量的依赖，直接双击/启动 `vDroid.app` 即可选择或拖拽 `UTM-VM-*.zip` 自动解压校验并创建到 `~/Library/Application Support/vDroid/VMs/`
   - 兼容标准 `.utm` 打包结构与扁平 `Data/` 结构，自动忽略 `__MACOSX`、重名自动递增后缀、失败清理临时目录，并读取 `config.plist` 内存/CPU 配置
   - 工具栏提供已创建 Android 环境切换菜单、一键 `Import .zip…` 与 `Reveal VMs Folder`，空态/就绪态画布提供引导按钮与拖拽导入
   - 运行态 Unix socket 目录改用基于路径哈希的短 ID（`vd-<12hex>`），避免长名称 zip 超出 macOS `sockaddr_un.sun_path` 104 字节上限
@@ -91,7 +91,7 @@
 - VM 虚拟配置面板已完成（`UI/VMConfigSheet.swift`、`VM/VMImporter.swift`）：
   - 导入 `UTM-VM-*.zip` 创建环境时自动弹出 **Create Android VM** 配置面板，已有环境在停止态也可通过工具栏/画布 **Settings** 随时修改
   - 支持配置：名称、CPU 核数、内存（RAM）、分辨率与 DPI（含手机/平板/桌面预设与自定义）、ADB/Fastboot 转发端口、音频开关
-  - 配置持久化保存在对应 `.utm/virtdroid.json`，修改分辨率/DPI 时同步更新 `vendor_boot` 命令行
+  - 配置持久化保存在对应 `.utm/vdroid.json`（兼容读取旧 `virtdroid.json`），修改分辨率/DPI 时同步更新 `vendor_boot` 命令行
 - 鼠标与触控板输入优化已完成（`VM/VMManager.swift`、`VM/QmpClient.swift`、`Input/InputController.swift`、`Display/MetalRenderer.swift`）：
   - 移除冗余的 `usb-mouse` 设备，避免 QEMU 将 `btn`/`wheel` 路由给 `usb-mouse` 导致 Android `tablet2multitouch` 收不到点击事件
   - 坐标与按键事件合并为单次原子 `input-send-event`，并支持拖拽边缘钳制（下拉通知栏/底部上滑手势不断触）
@@ -102,7 +102,7 @@
   - 工具栏新增扬声器弹出面板，支持应用内静音切换与 0–100% 音量滑块（持久化记忆）
   - 已验证：实机运行 `VM1` 出现 `audio listener registered`，与 D-Bus 显示链路协同正常
 - 共享目录（virtio-9p）已完成（`VM/VMImporter.swift`、`VM/VMManager.swift`、`UI/VMConfigSheet.swift`）：
-  - `VMSettings` 新增 `sharedFolderPath` / `sharedFolderReadOnly`（向后兼容旧 `virtdroid.json`），配置面板支持选择宿主机目录、只读开关与挂载命令提示
+  - `VMSettings` 新增 `sharedFolderPath` / `sharedFolderReadOnly`（向后兼容旧 `vdroid.json` / `virtdroid.json`），配置面板支持选择宿主机目录、只读开关与挂载命令提示
   - 启动 QEMU 自动挂载 `-fsdev local,security_model=mapped-xattr` + `-device virtio-9p-pci,mount_tag=hostshare`（Android guest 内核已确认包含 `9p` 文件系统支持）
 - 剪贴板已完成（`CDBusDisplay.c`、`VM/ClipboardBridge.swift`、`Input/InputController.swift`）：
   - QEMU 挂载 `virtio-serial-pci` + `qemu-vdagent`（`clipboard=on`），App 侧实现对称 `org.qemu.Display1.Clipboard`（`Register` / `Unregister` / `Grab` / `Release` / `Request`）并与 `NSPasteboard.general` 双向同步（支持含 `spice-vdagent` 的 guest）
@@ -125,7 +125,7 @@
 ## 4. 总体架构
 
 ```
-VirtDroid.app (SwiftUI)
+vDroid.app (SwiftUI)
 ├─ VMLibraryView / VMConfigView / VMWindowView
 ├─ VMManager
 │   ├─ 私有 dbus-daemon（每个 VM 一个 session bus）
@@ -146,10 +146,10 @@ VirtDroid.app (SwiftUI)
 
 ```
 macos-app/
-├─ VirtDroid.xcodeproj
-├─ VirtDroid/
+├─ vDroid.xcodeproj
+├─ vDroid/
 │   ├─ App/
-│   │   ├─ VirtDroidApp.swift
+│   │   ├─ vDroidApp.swift
 │   │   └─ AppState.swift
 │   ├─ VM/
 │   │   ├─ VMManager.swift
@@ -188,7 +188,7 @@ macos-app/
 ### 6.1 启动
 
 1. 解压/校验镜像（vda/vdb/efi_vars）
-2. 创建状态目录：`~/Library/Application Support/VirtDroid/VMs/<uuid>/`
+2. 创建状态目录：`~/Library/Application Support/vDroid/VMs/<uuid>/`
 3. 启动私有 `dbus-daemon --session --address=unix:path=<bus.sock> --nofork`
 4. 启动 QEMU：
    - `-display dbus,addr=unix:path=<bus.sock>,gl=off`
@@ -267,10 +267,10 @@ macos-app/
 
 ## 10. 应用标识
 
-- 应用名：**VirtDroid**
-- 工程：`VirtDroid.xcodeproj`
-- Bundle ID：`com.virtdroid.VirtDroid`（如有团队域名再替换）
-- 状态目录：`~/Library/Application Support/VirtDroid/`
+- 应用名：**vDroid**
+- 工程：`vDroid.xcodeproj`
+- Bundle ID：`com.vdroid.vDroid`（如有团队域名再替换）
+- 状态目录：`~/Library/Application Support/vDroid/`
 
 ## 11. 待确认
 

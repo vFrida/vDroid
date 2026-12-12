@@ -136,11 +136,15 @@ final class AudioBridge: ObservableObject {
     private var guestMuted = false
     private var guestVolume: Float = 1.0
 
-    private static let volumeDefaultsKey = "VirtDroid.audioVolume"
+    private static let volumeDefaultsKey = "vDroid.audioVolume"
+    private static let legacyVolumeDefaultsKey = "VirtDroid.audioVolume"
 
     init() {
         if UserDefaults.standard.object(forKey: Self.volumeDefaultsKey) != nil {
             let saved = UserDefaults.standard.float(forKey: Self.volumeDefaultsKey)
+            volume = min(max(saved, 0), 1)
+        } else if UserDefaults.standard.object(forKey: Self.legacyVolumeDefaultsKey) != nil {
+            let saved = UserDefaults.standard.float(forKey: Self.legacyVolumeDefaultsKey)
             volume = min(max(saved, 0), 1)
         }
     }
@@ -210,7 +214,7 @@ final class AudioBridge: ObservableObject {
             if let errorMessage {
                 vd_dbus_display_free_error(errorMessage)
             }
-            throw NSError(domain: "VirtDroid.Audio", code: 1,
+            throw NSError(domain: "vDroid.Audio", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: message])
         }
 
@@ -247,7 +251,7 @@ final class AudioBridge: ObservableObject {
         }
     }
 
-    // MARK: D-Bus Audio callbacks (virtdroid-audio thread)
+    // MARK: D-Bus Audio callbacks (vdroid-audio thread)
 
     private func handleInit(streamID: UInt64, format: StreamFormat) {
         stateLock.lock()

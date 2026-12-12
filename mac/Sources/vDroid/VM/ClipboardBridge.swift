@@ -38,7 +38,7 @@ final class ClipboardBridge: ObservableObject {
             if let errorMessage {
                 vd_dbus_display_free_error(errorMessage)
             }
-            throw NSError(domain: "VirtDroid.Clipboard", code: 1,
+            throw NSError(domain: "vDroid.Clipboard", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: message])
         }
 

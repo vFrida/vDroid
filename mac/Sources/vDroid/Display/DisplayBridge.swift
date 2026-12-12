@@ -68,7 +68,7 @@ final class DisplayBridge: ObservableObject, Identifiable {
             if let errorMessage {
                 vd_dbus_display_free_error(errorMessage)
             }
-            throw NSError(domain: "VirtDroid.Display", code: 1,
+            throw NSError(domain: "vDroid.Display", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: message])
         }
 
@@ -85,7 +85,7 @@ final class DisplayBridge: ObservableObject, Identifiable {
             if let errorMessage {
                 vd_dbus_display_free_error(errorMessage)
             }
-            throw NSError(domain: "VirtDroid.Display", code: 5,
+            throw NSError(domain: "vDroid.Display", code: 5,
                           userInfo: [NSLocalizedDescriptionKey: message])
         }
     }
@@ -157,18 +157,18 @@ final class DisplayBridge: ObservableObject, Identifiable {
 
     func saveSnapshot(to url: URL) throws {
         guard let image = makeSnapshotImage() else {
-            throw NSError(domain: "VirtDroid.Display", code: 2,
+            throw NSError(domain: "vDroid.Display", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "还没有收到画面帧"])
         }
         guard let destination = CGImageDestinationCreateWithURL(
             url as CFURL, "public.png" as CFString, 1, nil
         ) else {
-            throw NSError(domain: "VirtDroid.Display", code: 3,
+            throw NSError(domain: "vDroid.Display", code: 3,
                           userInfo: [NSLocalizedDescriptionKey: "无法创建 PNG 文件"])
         }
         CGImageDestinationAddImage(destination, image, nil)
         guard CGImageDestinationFinalize(destination) else {
-            throw NSError(domain: "VirtDroid.Display", code: 4,
+            throw NSError(domain: "vDroid.Display", code: 4,
                           userInfo: [NSLocalizedDescriptionKey: "写入 PNG 失败"])
         }
     }

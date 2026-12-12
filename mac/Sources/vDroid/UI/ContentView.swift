@@ -459,7 +459,7 @@ private struct DisplayPane: View {
                     .controlSize(.large)
                 Text(manager.importStatus ?? "Creating Android environment…")
                     .font(.headline)
-                Text("Extracting image into Application Support/VirtDroid/VMs")
+                Text("Extracting image into Application Support/vDroid/VMs")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -467,7 +467,7 @@ private struct DisplayPane: View {
             .allowsHitTesting(false)
         } else if manager.isRunning {
             VStack(spacing: 8) {
-                Text("VirtDroid")
+                Text("vDroid")
                     .font(.largeTitle.weight(.semibold))
                 Text(bridge.connected ? "Waiting for first frame…" : "Starting VM…")
                     .foregroundStyle(.secondary)
@@ -509,7 +509,7 @@ private struct DisplayPane: View {
             .foregroundStyle(.white)
         } else {
             VStack(spacing: 14) {
-                Text("VirtDroid")
+                Text("vDroid")
                     .font(.largeTitle.weight(.semibold))
                 Text("Select a UTM-VM-*.zip archive to create an Android environment.")
                     .font(.callout)

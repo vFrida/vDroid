@@ -9,11 +9,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
-struct VirtDroidApp: App {
+struct vDroidApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        WindowGroup("VirtDroid") {
+        WindowGroup("vDroid") {
             ContentView()
         }
         .defaultSize(width: 1100, height: 800)
@@ -45,7 +45,7 @@ struct VirtDroidApp: App {
                 Divider()
 
                 Button("Paste Clipboard to Android") {
-                    NotificationCenter.default.post(name: .virtDroidPasteClipboard, object: nil)
+                    NotificationCenter.default.post(name: .vDroidPasteClipboard, object: nil)
                 }
                 .keyboardShortcut("v", modifiers: [.command, .shift])
             }

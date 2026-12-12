@@ -7,7 +7,7 @@ import Foundation
 /// coalesced to the most recent position.
 final class InputController {
     private let client: QmpClient
-    private let queue = DispatchQueue(label: "com.virtdroid.input")
+    private let queue = DispatchQueue(label: "com.vdroid.input")
 
     private var pendingMove: (Double, Double)?
     private var moveScheduled = false

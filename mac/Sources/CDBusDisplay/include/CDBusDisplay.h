@@ -1,5 +1,5 @@
-#ifndef VIRT_DROID_CDBUS_DISPLAY_H
-#define VIRT_DROID_CDBUS_DISPLAY_H
+#ifndef VDROID_CDBUS_DISPLAY_H
+#define VDROID_CDBUS_DISPLAY_H
 
 #include <stdint.h>
 

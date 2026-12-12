@@ -116,18 +116,45 @@ enum VMImportError: LocalizedError {
     }
 }
 
-/// Manages the local VM library at `~/Library/Application Support/VirtDroid/VMs/`
+/// Manages the local VM library at `~/Library/Application Support/vDroid/VMs/`
 /// and imports `UTM-VM-*.zip` archives into ready-to-run `.utm` bundles.
 enum VMImporter {
     static let requiredDataFiles = ["vda.qcow2", "vdb.qcow2", "efi_vars.fd"]
 
     static var libraryDirectory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("vDroid", isDirectory: true)
+            .appendingPathComponent("VMs", isDirectory: true)
+    }
+
+    private static var legacyLibraryDirectory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("VirtDroid", isDirectory: true)
             .appendingPathComponent("VMs", isDirectory: true)
     }
 
+    /// Migrates VMs from the previous `Application Support/VirtDroid/VMs` folder
+    /// into `Application Support/vDroid/VMs` on first run after the rename.
+    static func migrateLegacyLibraryIfNeeded() {
+        let fm = FileManager.default
+        let legacy = legacyLibraryDirectory
+        let current = libraryDirectory
+        guard fm.fileExists(atPath: legacy.path),
+              let items = try? fm.contentsOfDirectory(at: legacy, includingPropertiesForKeys: nil),
+              !items.isEmpty else {
+            return
+        }
+        try? fm.createDirectory(at: current, withIntermediateDirectories: true)
+        for item in items where item.pathExtension.lowercased() == "utm" {
+            let dest = current.appendingPathComponent(item.lastPathComponent)
+            if !fm.fileExists(atPath: dest.path) {
+                try? fm.moveItem(at: item, to: dest)
+            }
+        }
+    }
+
     static func ensureLibraryDirectory() throws -> URL {
+        migrateLegacyLibraryIfNeeded()
         let dir = libraryDirectory
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
@@ -135,6 +162,9 @@ enum VMImporter {
 
     /// Lists all valid `.utm` bundles stored in the managed VM library.
     static func listManagedVMs(in directory: URL? = nil) -> [VMEntry] {
+        if directory == nil {
+            migrateLegacyLibraryIfNeeded()
+        }
         let dir = directory ?? libraryDirectory
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: dir,
@@ -182,28 +212,30 @@ enum VMImporter {
     }
 
     static func loadSettings(in bundleURL: URL, fallbackName: String) -> VMSettings {
-        let settingsURL = bundleURL.appendingPathComponent("virtdroid.json")
-        if let data = try? Data(contentsOf: settingsURL),
-           var decoded = try? JSONDecoder().decode(VMSettings.self, from: data) {
-            if decoded.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                decoded.displayName = fallbackName
+        for filename in ["vdroid.json", "virtdroid.json"] {
+            let settingsURL = bundleURL.appendingPathComponent(filename)
+            if let data = try? Data(contentsOf: settingsURL),
+               var decoded = try? JSONDecoder().decode(VMSettings.self, from: data) {
+                if decoded.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    decoded.displayName = fallbackName
+                }
+                return decoded
             }
-            return decoded
         }
         let metadata = readConfigPlist(in: bundleURL)
         return VMSettings.defaults(name: fallbackName, memoryMB: metadata.memoryMB, cpus: metadata.cpus)
     }
 
     static func saveSettings(_ settings: VMSettings, in bundleURL: URL) throws {
-        let settingsURL = bundleURL.appendingPathComponent("virtdroid.json")
+        let settingsURL = bundleURL.appendingPathComponent("vdroid.json")
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(settings)
         try data.write(to: settingsURL, options: .atomic)
     }
 
-    /// Extracts a `UTM-VM-*.zip` archive into `~/Library/Application Support/VirtDroid/VMs/<name>.utm`,
-    /// persists `settings` into `virtdroid.json`, and patches `vendor_boot` display parameters.
+    /// Extracts a `UTM-VM-*.zip` archive into `~/Library/Application Support/vDroid/VMs/<name>.utm`,
+    /// persists `settings` into `vdroid.json`, and patches `vendor_boot` display parameters.
     /// Runs synchronously; call from a background task.
     static func importZip(
         at zipURL: URL,
@@ -377,7 +409,7 @@ enum VMImporter {
         }
     }
 
-    /// Ensures `vendor_boot` is configured for VirtDroid's `virtio-gpu-pci` display:
+    /// Ensures `vendor_boot` is configured for vDroid's `virtio-gpu-pci` display:
     /// - Strips headless VKMS parameters (`androidboot.gpu=vkms`, `virtio_gpu.modeset=0`)
     ///   shipped in some `UTM-VM-*.zip` archives.
     /// - Applies the chosen `virtio_gpu.force_resolution` and `androidboot.lcd_density`

@@ -9,7 +9,7 @@ enum DisplayLayout: Equatable, Hashable {
 }
 
 extension Notification.Name {
-    static let virtDroidPasteClipboard = Notification.Name("VirtDroid.pasteClipboard")
+    static let vDroidPasteClipboard = Notification.Name("vDroid.pasteClipboard")
 }
 
 struct PendingZipImport: Identifiable {
@@ -74,7 +74,8 @@ final class VMManager: ObservableObject {
     private var stateDirectory: URL?
     private var logHandle: FileHandle?
 
-    private static let selectedImageKey = "VirtDroid.selectedImagePath"
+    private static let selectedImageKey = "vDroid.selectedImagePath"
+    private static let legacySelectedImageKey = "VirtDroid.selectedImagePath"
 
     init() {
         serial.onFirstData = { [weak self] in
@@ -87,7 +88,7 @@ final class VMManager: ObservableObject {
             self?.appendLog(message)
         }
         NotificationCenter.default.addObserver(
-            forName: .virtDroidPasteClipboard,
+            forName: .vDroidPasteClipboard,
             object: nil,
             queue: .main
         ) { [weak self] _ in
@@ -109,8 +110,18 @@ final class VMManager: ObservableObject {
     func loadInitialState() {
         refreshLibrary()
 
-        if let saved = UserDefaults.standard.string(forKey: Self.selectedImageKey) {
-            let url = URL(fileURLWithPath: saved).standardizedFileURL
+        let saved = UserDefaults.standard.string(forKey: Self.selectedImageKey)
+            ?? UserDefaults.standard.string(forKey: Self.legacySelectedImageKey)
+        if let saved {
+            var url = URL(fileURLWithPath: saved).standardizedFileURL
+            if !VMImporter.isValidUTMBundle(url),
+               saved.contains("/Application Support/VirtDroid/VMs/") {
+                let migrated = saved.replacingOccurrences(
+                    of: "/Application Support/VirtDroid/VMs/",
+                    with: "/Application Support/vDroid/VMs/"
+                )
+                url = URL(fileURLWithPath: migrated).standardizedFileURL
+            }
             if url.pathExtension.lowercased() == "utm", VMImporter.isValidUTMBundle(url) {
                 selectVM(VMImporter.makeEntry(for: url))
                 return
@@ -367,7 +378,7 @@ final class VMManager: ObservableObject {
         let panel = NSSavePanel()
         panel.title = "Save screenshot"
         panel.allowedContentTypes = [.png]
-        panel.nameFieldStringValue = "VirtDroid-\(Self.screenshotFormatter.string(from: Date())).png"
+        panel.nameFieldStringValue = "vDroid-\(Self.screenshotFormatter.string(from: Date())).png"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             try display.saveSnapshot(to: url)
@@ -382,7 +393,7 @@ final class VMManager: ObservableObject {
             loadInitialState()
         }
         guard let config else {
-            throw NSError(domain: "VirtDroid", code: 1,
+            throw NSError(domain: "vDroid", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "请先导入 UTM-VM-*.zip 或选择 .utm 镜像"])
         }
 
@@ -392,7 +403,7 @@ final class VMManager: ObservableObject {
         let efiVars = dataDirectory.appendingPathComponent("efi_vars.fd")
         for file in [vda, vdb, efiVars] {
             guard FileManager.default.fileExists(atPath: file.path) else {
-                throw NSError(domain: "VirtDroid", code: 2,
+                throw NSError(domain: "vDroid", code: 2,
                               userInfo: [NSLocalizedDescriptionKey: "缺少 \(file.lastPathComponent)"])
             }
         }
@@ -528,10 +539,21 @@ final class VMManager: ObservableObject {
         serial.start(socketPath: serialSocketPath)
         appendLog("serial console: \(serialSocketPath)")
 
-        try waitForSocket(qmpPath, timeout: 15)
+        try waitForSocket(qmpPath, timeout: 15, process: qemu, logPath: qemuLogPath)
+
+        if !qemu.isRunning {
+            throw Self.processExitedError(name: "QEMU", process: qemu, logPath: qemuLogPath)
+        }
 
         let client = QmpClient()
-        try client.connect(path: qmpPath)
+        do {
+            try client.connect(path: qmpPath)
+        } catch {
+            if !qemu.isRunning {
+                throw Self.processExitedError(name: "QEMU", process: qemu, logPath: qemuLogPath)
+            }
+            throw error
+        }
         qmp = client
         let qemuStatus = try client.queryStatus()
         appendLog("qemu status: \(qemuStatus)")
@@ -586,28 +608,44 @@ final class VMManager: ObservableObject {
 
     private func makeStateDirectory(name: String) throws -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("VirtDroid", isDirectory: true)
+            .appendingPathComponent("vDroid", isDirectory: true)
             .appendingPathComponent("Logs", isDirectory: true)
             .appendingPathComponent(name, isDirectory: true)
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         if logHandle == nil {
-            let logPath = base.appendingPathComponent("virtdroid.log")
+            let logPath = base.appendingPathComponent("vdroid.log")
             FileManager.default.createFile(atPath: logPath.path, contents: nil)
             logHandle = try FileHandle(forWritingTo: logPath)
         }
         return base
     }
 
-    private func waitForSocket(_ path: String, timeout: TimeInterval) throws {
+    private func waitForSocket(_ path: String, timeout: TimeInterval,
+                               process: Process? = nil, logPath: String? = nil) throws {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
+            if let process, !process.isRunning {
+                throw Self.processExitedError(name: "QEMU", process: process, logPath: logPath)
+            }
             if FileManager.default.fileExists(atPath: path) {
                 return
             }
             Thread.sleep(forTimeInterval: 0.1)
         }
-        throw NSError(domain: "VirtDroid", code: 3,
+        throw NSError(domain: "vDroid", code: 3,
                       userInfo: [NSLocalizedDescriptionKey: "等待 socket 超时: \(path)"])
+    }
+
+    private static func processExitedError(name: String, process: Process, logPath: String?) -> NSError {
+        var detail = "\(name) exited early (status \(process.terminationStatus))"
+        if let logPath,
+           let text = try? String(contentsOfFile: logPath, encoding: .utf8) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                detail = trimmed
+            }
+        }
+        return NSError(domain: "vDroid", code: 4, userInfo: [NSLocalizedDescriptionKey: detail])
     }
 
     private func appendLog(_ line: String) {
