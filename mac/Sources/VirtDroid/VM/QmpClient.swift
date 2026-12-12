@@ -18,6 +18,7 @@ enum QmpError: LocalizedError {
 final class QmpClient {
     private var fd: Int32 = -1
     private var buffer = Data()
+    private let lock = NSLock()
 
     deinit {
         close()
@@ -52,7 +53,6 @@ final class QmpClient {
 
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
-        let maxPath = MemoryLayout.size(ofValue: address.sun_path)
         withUnsafeMutableBytes(of: &address.sun_path) { raw in
             let destination = raw.bindMemory(to: CChar.self)
             _ = path.utf8CString.withUnsafeBufferPointer { source in
@@ -73,6 +73,9 @@ final class QmpClient {
 
     @discardableResult
     func execute(_ command: String, arguments: [String: Any]? = nil) throws -> Any? {
+        lock.lock()
+        defer { lock.unlock() }
+
         var payload: [String: Any] = ["execute": command]
         if let arguments {
             payload["arguments"] = arguments
@@ -126,6 +129,17 @@ final class QmpClient {
     func mouseAbsolute(x: Int, y: Int, width: Int, height: Int) throws {
         let absX = max(0, min(0x7FFF, x * 0x7FFF / max(1, width)))
         let absY = max(0, min(0x7FFF, y * 0x7FFF / max(1, height)))
+        let events: [[String: Any]] = [
+            ["type": "abs", "data": ["axis": "x", "value": absX]],
+            ["type": "abs", "data": ["axis": "y", "value": absY]],
+        ]
+        _ = try execute("input-send-event", arguments: ["events": events])
+    }
+
+    /// Absolute pointer move with coordinates already normalized to 0...1.
+    func mouseAbsolute(normalizedX: Double, normalizedY: Double) throws {
+        let absX = max(0, min(0x7FFF, Int(normalizedX * 32767.0)))
+        let absY = max(0, min(0x7FFF, Int(normalizedY * 32767.0)))
         let events: [[String: Any]] = [
             ["type": "abs", "data": ["axis": "x", "value": absX]],
             ["type": "abs", "data": ["axis": "y", "value": absY]],
