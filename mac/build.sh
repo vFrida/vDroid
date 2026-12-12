@@ -91,6 +91,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleDisplayName</key><string>$APP_NAME</string>
     <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
     <key>CFBundleExecutable</key><string>$APP_NAME</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
     <key>CFBundleVersion</key><string>$BUILD_NO</string>
@@ -103,6 +104,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 install -m 0755 "$BIN" "$APP/Contents/MacOS/$APP_NAME"
+if [ -f "$ROOT/Resources/AppIcon.icns" ]; then
+    cp -f "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+fi
 
 abspath() { ( cd "$(dirname "$1")" >/dev/null 2>&1 && printf '%s/%s' "$(pwd -P)" "$(basename "$1")" ); }
 is_external() { case "$1" in /opt/homebrew/*|/usr/local/*) return 0 ;; *) return 1 ;; esac; }
