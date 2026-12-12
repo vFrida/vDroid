@@ -11,6 +11,8 @@ final class DisplayMTKView: MTKView, MTKViewDelegate {
     private var pipeline: MTLRenderPipelineState?
     private var sampler: MTLSamplerState?
     private var texture: MTLTexture?
+    private var scaleMode: DisplayScaleMode = .fit
+    private var zoom: CGFloat = 1
 
     init(bridge: DisplayBridge) {
         self.bridge = bridge
@@ -37,6 +39,13 @@ final class DisplayMTKView: MTKView, MTKViewDelegate {
 
     func detach() {
         bridge.onFrameUpdated = nil
+    }
+
+    func apply(scaleMode: DisplayScaleMode, zoom: CGFloat) {
+        guard self.scaleMode != scaleMode || self.zoom != zoom else { return }
+        self.scaleMode = scaleMode
+        self.zoom = zoom
+        needsDisplay = true
     }
 
     private func setUpMetal() {
@@ -89,20 +98,24 @@ final class DisplayMTKView: MTKView, MTKViewDelegate {
             encoder.setFragmentSamplerState(sampler, index: 0)
 
             let target = drawableSize
-            if target.width > 0, target.height > 0 {
-                let scale = min(target.width / CGFloat(texture.width),
-                                target.height / CGFloat(texture.height))
+            if target.width > 0, target.height > 0,
+               bounds.width > 0, bounds.height > 0 {
+                let backing = target.width / bounds.width
+                let scale = pointScale(imageWidth: CGFloat(texture.width),
+                                       imageHeight: CGFloat(texture.height)) * backing
                 let drawWidth = CGFloat(texture.width) * scale
                 let drawHeight = CGFloat(texture.height) * scale
-                encoder.setViewport(MTLViewport(
-                    originX: Double((target.width - drawWidth) / 2),
-                    originY: Double((target.height - drawHeight) / 2),
-                    width: Double(drawWidth),
-                    height: Double(drawHeight),
-                    znear: 0,
-                    zfar: 1
-                ))
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                if drawWidth > 0, drawHeight > 0 {
+                    encoder.setViewport(MTLViewport(
+                        originX: Double((target.width - drawWidth) / 2),
+                        originY: Double((target.height - drawHeight) / 2),
+                        width: Double(drawWidth),
+                        height: Double(drawHeight),
+                        znear: 0,
+                        zfar: 1
+                    ))
+                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                }
             }
         }
 
@@ -156,6 +169,19 @@ final class DisplayMTKView: MTKView, MTKViewDelegate {
                 )
             }
         }
+    }
+
+    private func pointScale(imageWidth: CGFloat, imageHeight: CGFloat) -> CGFloat {
+        guard imageWidth > 0, imageHeight > 0,
+              bounds.width > 0, bounds.height > 0 else { return 1 }
+        let base: CGFloat
+        switch scaleMode {
+        case .fit:
+            base = min(bounds.width / imageWidth, bounds.height / imageHeight)
+        case .actual:
+            base = 1
+        }
+        return max(0.01, base * zoom)
     }
 
     private static let shaderSource = #"""
@@ -220,7 +246,7 @@ extension DisplayMTKView {
         guard bridge.width > 0, bridge.height > 0,
               bounds.width > 0, bounds.height > 0 else { return nil }
         let imageSize = NSSize(width: bridge.width, height: bridge.height)
-        let scale = min(bounds.width / imageSize.width, bounds.height / imageSize.height)
+        let scale = pointScale(imageWidth: imageSize.width, imageHeight: imageSize.height)
         let drawSize = NSSize(width: imageSize.width * scale, height: imageSize.height * scale)
         return CGRect(
             x: bounds.midX - drawSize.width / 2,
@@ -237,7 +263,14 @@ extension DisplayMTKView {
         let nx = (point.x - rect.minX) / rect.width
         // NSView is bottom-left origin; guest framebuffer is top-left origin.
         let ny = 1.0 - (point.y - rect.minY) / rect.height
+        guard nx >= 0, nx <= 1, ny >= 0, ny <= 1 else { return nil }
         return (Double(nx), Double(ny))
+    }
+
+    override func magnify(with event: NSEvent) {
+        let options = DisplayViewOptions.shared
+        let factor = 1 + event.magnification
+        options.zoom = min(options.maxZoom, max(options.minZoom, options.zoom * factor))
     }
 
     override func mouseMoved(with event: NSEvent) {

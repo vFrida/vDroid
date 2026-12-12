@@ -1,7 +1,9 @@
+import AppKit
 import SwiftUI
 
 struct ContentView: View {
     @StateObject private var manager = VMManager()
+    @ObservedObject private var viewOptions = DisplayViewOptions.shared
     @State private var sidePanel: SidePanel = .serial
 
     var body: some View {
@@ -9,7 +11,7 @@ struct ContentView: View {
             toolbar
             Divider()
             HSplitView {
-                DisplayPane(bridge: manager.display, input: manager.input)
+                DisplayPane(bridge: manager.display, input: manager.input, options: viewOptions)
                     .frame(minWidth: 480, minHeight: 640)
                 sidePane
                     .frame(minWidth: 280, idealWidth: 360)
@@ -39,6 +41,17 @@ struct ContentView: View {
                 .disabled(manager.isRunning)
             Button("Screenshot…") { manager.saveScreenshot() }
                 .disabled(!manager.isRunning)
+            Menu("View") {
+                Button("Fit to Window") { viewOptions.fitToWindow() }
+                Button("Actual Size") { viewOptions.actualSize() }
+                Divider()
+                Button("Zoom In") { viewOptions.zoomIn() }
+                Button("Zoom Out") { viewOptions.zoomOut() }
+                Divider()
+                Button("Toggle Full Screen") {
+                    NSApp.keyWindow?.toggleFullScreen(nil)
+                }
+            }
 
             Divider().frame(height: 20)
 
@@ -119,11 +132,12 @@ private struct DisplayStatus: View {
 private struct DisplayPane: View {
     @ObservedObject var bridge: DisplayBridge
     let input: InputController?
+    @ObservedObject var options: DisplayViewOptions
 
     var body: some View {
         ZStack {
             Color.black
-            VMDisplayView(bridge: bridge, input: input)
+            VMDisplayView(bridge: bridge, input: input, options: options)
             if bridge.width == 0 {
                 VStack(spacing: 8) {
                     Text("VirtDroid")

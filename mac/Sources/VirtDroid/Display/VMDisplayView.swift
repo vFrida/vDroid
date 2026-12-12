@@ -3,6 +3,7 @@ import SwiftUI
 struct VMDisplayView: NSViewRepresentable {
     let bridge: DisplayBridge
     let input: InputController?
+    @ObservedObject var options: DisplayViewOptions
 
     func makeNSView(context: Context) -> DisplayMTKView {
         DisplayMTKView(bridge: bridge)
@@ -10,6 +11,7 @@ struct VMDisplayView: NSViewRepresentable {
 
     func updateNSView(_ nsView: DisplayMTKView, context: Context) {
         nsView.input = input
+        nsView.apply(scaleMode: options.scaleMode, zoom: options.zoom)
     }
 
     static func dismantleNSView(_ nsView: DisplayMTKView, coordinator: ()) {

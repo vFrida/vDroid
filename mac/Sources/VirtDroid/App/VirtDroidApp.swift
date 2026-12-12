@@ -18,5 +18,30 @@ struct VirtDroidApp: App {
         }
         .defaultSize(width: 1100, height: 800)
         .windowResizability(.contentMinSize)
+        .commands {
+            CommandMenu("Display") {
+                Button("Fit to Window") {
+                    DisplayViewOptions.shared.fitToWindow()
+                }
+                .keyboardShortcut("9", modifiers: .command)
+
+                Button("Actual Size") {
+                    DisplayViewOptions.shared.actualSize()
+                }
+                .keyboardShortcut("0", modifiers: .command)
+
+                Divider()
+
+                Button("Zoom In") {
+                    DisplayViewOptions.shared.zoomIn()
+                }
+                .keyboardShortcut("=", modifiers: .command)
+
+                Button("Zoom Out") {
+                    DisplayViewOptions.shared.zoomOut()
+                }
+                .keyboardShortcut("-", modifiers: .command)
+            }
+        }
     }
 }
