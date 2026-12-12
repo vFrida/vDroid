@@ -6,6 +6,13 @@ import Virtualization
 
 extension Notification.Name {
     static let vDroidPasteClipboard = Notification.Name("vDroid.pasteClipboard")
+    static let vDroidToggleInspector = Notification.Name("vDroid.toggleInspector")
+    static let vDroidStartOrTogglePause = Notification.Name("vDroid.startOrTogglePause")
+    static let vDroidStopVM = Notification.Name("vDroid.stopVM")
+    static let vDroidResetVM = Notification.Name("vDroid.resetVM")
+    static let vDroidTakeScreenshot = Notification.Name("vDroid.takeScreenshot")
+    static let vDroidOpenSettings = Notification.Name("vDroid.openSettings")
+    static let vDroidImportZip = Notification.Name("vDroid.importZip")
 }
 
 struct PendingZipImport: Identifiable {
@@ -35,6 +42,7 @@ final class VMManager: NSObject, ObservableObject, VZVirtualMachineDelegate {
     @Published private(set) var guestPixelSize = CGSize(width: 720, height: 1280)
     @Published var pendingZipImport: PendingZipImport?
     @Published var isEditingSettings = false
+    @Published private(set) var toast: ToastMessage?
 
     let displayHost = VZDisplayHostController()
     let serial = SerialConsole()
@@ -42,6 +50,7 @@ final class VMManager: NSObject, ObservableObject, VZVirtualMachineDelegate {
 
     private let adbForwarder = AdbPortForwarder()
     private var ipPollTimer: Timer?
+    private var toastDismissTask: Task<Void, Never>?
     private var currentMAC: String?
     private var logHandle: FileHandle?
 
@@ -67,6 +76,66 @@ final class VMManager: NSObject, ObservableObject, VZVirtualMachineDelegate {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.pasteClipboard()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: .vDroidStartOrTogglePause,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.isRunning {
+                    self.togglePause()
+                } else {
+                    self.start()
+                }
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: .vDroidStopVM,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.stop()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: .vDroidResetVM,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.reset()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: .vDroidTakeScreenshot,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.saveScreenshot()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: .vDroidOpenSettings,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.isRunning, !self.isImporting, !self.isPreparing, self.selectedVM != nil else { return }
+                self.isEditingSettings = true
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: .vDroidImportZip,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.importZip()
             }
         }
         NotificationCenter.default.addObserver(
@@ -205,6 +274,7 @@ final class VMManager: NSObject, ObservableObject, VZVirtualMachineDelegate {
             let updated = VMImporter.makeEntry(for: current.url, isManaged: current.isManaged)
             selectVM(updated)
             appendLog("updated VM settings: \(settings.cpus) vCPU, \(settings.memoryMB) MB, \(settings.resolution), ADB:\(settings.adbPort)\(patched ? " (vendor_boot updated)" : "")")
+            showToast("Saved settings for \(settings.displayName)", style: .success)
         } catch {
             importError = "Failed to save VM settings: \(error.localizedDescription)"
             appendLog("save settings failed: \(error.localizedDescription)")
@@ -248,6 +318,31 @@ final class VMManager: NSObject, ObservableObject, VZVirtualMachineDelegate {
 
     func clearImportError() {
         importError = nil
+    }
+
+    func clearLog() {
+        log = ""
+    }
+
+    func showToast(_ text: String, style: ToastMessage.Style = .info) {
+        toastDismissTask?.cancel()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            toast = ToastMessage(text: text, style: style)
+        }
+        toastDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            guard !Task.isCancelled, let self else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                self.toast = nil
+            }
+        }
+    }
+
+    func copyADBConnectCommand() {
+        guard let port = selectedVM?.settings.adbPort else { return }
+        let cmd = "adb connect 127.0.0.1:\(port)"
+        UIFormatters.copyToPasteboard(cmd)
+        showToast("Copied: \(cmd)", style: .success)
     }
 
     // MARK: Lifecycle (Apple Virtualization.framework)
@@ -380,15 +475,19 @@ final class VMManager: NSObject, ObservableObject, VZVirtualMachineDelegate {
         guard isRunning, !isPaused else { return }
         guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
             appendLog("clipboard paste skipped: macOS clipboard is empty")
+            showToast("Clipboard is empty", style: .warning)
             return
         }
         let sent = displayHost.typeText(text)
         if sent == 0 {
             appendLog("clipboard paste: no printable ASCII characters to type")
+            showToast("No printable ASCII text in clipboard", style: .warning)
         } else if sent < text.count {
             appendLog("pasted \(sent)/\(text.count) ASCII characters from clipboard")
+            showToast("Pasted \(sent)/\(text.count) ASCII characters", style: .info)
         } else {
             appendLog("pasted \(sent) characters from clipboard")
+            showToast("Pasted \(sent) character\(sent == 1 ? "" : "s") to Android", style: .success)
         }
     }
 
@@ -402,8 +501,10 @@ final class VMManager: NSObject, ObservableObject, VZVirtualMachineDelegate {
         do {
             try displayHost.saveScreenshot(to: url)
             appendLog("screenshot: \(url.path)")
+            showToast("Saved \(url.lastPathComponent)", style: .success)
         } catch {
             appendLog("screenshot failed: \(error.localizedDescription)")
+            showToast("Screenshot failed", style: .warning)
         }
     }
 

@@ -3,136 +3,180 @@ import SwiftUI
 
 struct SerialConsoleView: View {
     @ObservedObject var console: SerialConsole
+    var onCopyFeedback: ((String) -> Void)? = nil
+
     @State private var command = ""
+    @State private var autoScroll = true
+    @State private var history: [String] = []
+    @State private var historyIndex: Int? = nil
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
+            headerBar
+            Divider()
+
+            if console.text.isEmpty {
+                emptyPlaceholder
+            } else {
+                FastMonospaceTextView(text: console.text, autoScroll: autoScroll, fontSize: 11)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            Divider()
+            inputBar
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 5) {
                 Circle()
                     .fill(console.connected ? Color.green : Color.orange)
                     .frame(width: 7, height: 7)
-                Text(console.connected ? "Serial connected" : "Waiting for serial…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("Clear") { console.clear() }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                    .disabled(console.text.isEmpty)
+                Text(console.connected ? "Connected (hvc0)" : "Waiting for serial…")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(console.connected ? .primary : .secondary)
+                    .lineLimit(1)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
 
-            Divider()
+            Spacer()
 
-            ConsoleTextView(text: console.text)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            Divider()
-
-            HStack(spacing: 6) {
-                TextField("Send command…", text: $command)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(.caption, design: .monospaced))
-                    .onSubmit(send)
-                Button("Send", action: send)
-                    .disabled(!console.connected || command.isEmpty)
+            Toggle(isOn: $autoScroll) {
+                Image(systemName: "arrow.down.to.line")
+                    .font(.system(size: 11))
             }
-            .padding(8)
+            .toggleStyle(.button)
+            .buttonStyle(.borderless)
+            .foregroundStyle(autoScroll ? Color.accentColor : Color.secondary)
+            .help(autoScroll ? "Auto-scroll enabled" : "Auto-scroll paused")
+
+            Button {
+                UIFormatters.copyToPasteboard(console.text)
+                onCopyFeedback?("Copied serial console output")
+            } label: {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(.borderless)
+            .disabled(console.text.isEmpty)
+            .help("Copy console output")
+
+            Button {
+                console.clear()
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(.borderless)
+            .disabled(console.text.isEmpty)
+            .help("Clear serial console")
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.35))
+    }
+
+    private var emptyPlaceholder: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "terminal")
+                .font(.system(size: 24, weight: .light))
+                .foregroundStyle(.tertiary)
+            Text(console.connected ? "Serial console ready" : "No serial output yet")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.secondary)
+            Text(console.connected
+                 ? "Type a shell command below to interact with the guest console."
+                 : "Kernel boot logs and Android virtio-console output appear here once the VM starts.")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 20)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .textBackgroundColor))
+    }
+
+    private var inputBar: some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 5) {
+                Text("$")
+                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(console.connected ? Color.green : Color.secondary)
+                TextField("Send command… (↑/↓ history)", text: $command)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .disabled(!console.connected)
+                    .onSubmit(send)
+                    .onKeyPress(.upArrow) {
+                        navigateHistory(up: true)
+                        return .handled
+                    }
+                    .onKeyPress(.downArrow) {
+                        navigateHistory(up: false)
+                        return .handled
+                    }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+                    )
+            )
+
+            Button {
+                send()
+            } label: {
+                Image(systemName: "paperplane.fill")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(!console.connected || command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .help("Send command to serial console")
+        }
+        .padding(8)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.6))
     }
 
     private func send() {
         let line = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !line.isEmpty else { return }
+        if history.last != line {
+            history.append(line)
+            if history.count > 100 {
+                history.removeFirst()
+            }
+        }
+        historyIndex = nil
         console.send(line)
         command = ""
     }
-}
 
-/// Appends only the new suffix to an NSTextView. A plain SwiftUI Text of a
-/// growing boot log is re-laid out at every publish and pegs a core.
-private struct ConsoleTextView: NSViewRepresentable {
-    let text: String
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeNSView(context: Context) -> NSScrollView {
-        context.coordinator.scrollView
-    }
-
-    func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        context.coordinator.update(text: text)
-    }
-
-    final class Coordinator {
-        let scrollView = NSScrollView()
-        let textView = NSTextView()
-        private let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        private var currentText = ""
-
-        init() {
-            scrollView.hasVerticalScroller = true
-            scrollView.autohidesScrollers = true
-            scrollView.borderType = .noBorder
-            scrollView.drawsBackground = true
-            scrollView.backgroundColor = .textBackgroundColor
-
-            textView.minSize = NSSize(width: 0, height: 0)
-            textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude,
-                                      height: CGFloat.greatestFiniteMagnitude)
-            textView.isVerticallyResizable = true
-            textView.isHorizontallyResizable = false
-            textView.autoresizingMask = [.width]
-            textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
-            textView.textContainer?.widthTracksTextView = true
-            textView.isEditable = false
-            textView.isSelectable = true
-            textView.allowsUndo = false
-            textView.drawsBackground = true
-            textView.backgroundColor = .textBackgroundColor
-            textView.textContainerInset = NSSize(width: 6, height: 6)
-            textView.font = font
-            textView.frame = NSRect(x: 0, y: 0, width: 400, height: 400)
-            scrollView.documentView = textView
-        }
-
-        func update(text: String) {
-            guard text != currentText else { return }
-            let followTail = isAtBottom
-
-            if !currentText.isEmpty, text.hasPrefix(currentText) {
-                let suffix = String(text.dropFirst(currentText.count))
-                if !suffix.isEmpty {
-                    let attributes: [NSAttributedString.Key: Any] = [
-                        .font: font,
-                        .foregroundColor: NSColor.textColor,
-                    ]
-                    textView.textStorage?.append(
-                        NSAttributedString(string: suffix, attributes: attributes)
-                    )
-                }
-            } else if text.isEmpty {
-                textView.string = ""
+    private func navigateHistory(up: Bool) {
+        guard !history.isEmpty else { return }
+        if up {
+            if let idx = historyIndex {
+                historyIndex = max(0, idx - 1)
             } else {
-                textView.string = text
-                textView.font = font
+                historyIndex = history.count - 1
             }
-            currentText = text
-
-            if followTail {
-                textView.scrollToEndOfDocument(nil)
+            if let idx = historyIndex {
+                command = history[idx]
             }
-        }
-
-        private var isAtBottom: Bool {
-            let visible = scrollView.documentVisibleRect
-            let contentHeight = textView.bounds.height
-            return visible.maxY >= contentHeight - 24
+        } else {
+            guard let idx = historyIndex else { return }
+            if idx + 1 < history.count {
+                historyIndex = idx + 1
+                command = history[idx + 1]
+            } else {
+                historyIndex = nil
+                command = ""
+            }
         }
     }
 }
-
