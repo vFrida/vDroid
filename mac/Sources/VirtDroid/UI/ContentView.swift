@@ -36,6 +36,8 @@ struct ContentView: View {
 
             Button("Choose .utm…") { manager.chooseImage() }
                 .disabled(manager.isRunning)
+            Button("Screenshot…") { manager.saveScreenshot() }
+                .disabled(!manager.isRunning)
 
             Divider().frame(height: 20)
 

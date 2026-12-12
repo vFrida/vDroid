@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct VMConfig {
     var name: String
@@ -135,6 +136,20 @@ final class VMManager: ObservableObject {
             appendLog("reset")
         } catch {
             appendLog("reset failed: \(error.localizedDescription)")
+        }
+    }
+
+    func saveScreenshot() {
+        let panel = NSSavePanel()
+        panel.title = "Save screenshot"
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = "VirtDroid-\(Self.screenshotFormatter.string(from: Date())).png"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try display.saveSnapshot(to: url)
+            appendLog("screenshot: \(url.path)")
+        } catch {
+            appendLog("screenshot failed: \(error.localizedDescription)")
         }
     }
 
@@ -287,6 +302,12 @@ final class VMManager: ObservableObject {
     private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
+    private static let screenshotFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
         return formatter
     }()
 
