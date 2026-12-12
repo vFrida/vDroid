@@ -32,6 +32,18 @@ final class VMManager: ObservableObject {
 
     private static let selectedImageKey = "VirtDroid.selectedImagePath"
 
+    init() {
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.stop()
+            }
+        }
+    }
+
     func selectDefaultImage() {
         if let override = ProcessInfo.processInfo.environment["VIRTDROID_IMAGE"], !override.isEmpty {
             let url = URL(fileURLWithPath: override).standardizedFileURL
